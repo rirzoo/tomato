@@ -4,10 +4,11 @@ name: tomato
 
 x-app: &app
   build: .
-  image: tomato-live
+  image: tomato-live:${TAG:-latest}
   restart: unless-stopped
   environment: &env
-    DATABASE_URL: postgres://tomato:${POSTGRES_PASSWORD:?copy .env.example to .env}@postgres:5432/tomato
+    DATABASE_URL: postgres://tomato:${POSTGRES_PASSWORD:?copy .env.example to .env}@${DB_HOST:-postgres}:5432/tomato
+    DB_MAX_CONNS: ${DB_MAX_CONNS:-20} # per process
     REDIS_ADDR: redis:6379
     JWT_SECRET: ${JWT_SECRET:?set it in .env}
     WEBHOOK_SECRET: ${WEBHOOK_SECRET:?set it in .env}
@@ -21,6 +22,8 @@ x-api: &api
     GEMINI_API_KEY: ${GEMINI_API_KEY:-}
     GEMINI_API_KEY_SPARE: ${GEMINI_API_KEY_SPARE:-}
     GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
+    HIVE_API_KEY: ${HIVE_API_KEY:-}
+    HIVE_MODEL: ${HIVE_MODEL:-deepseek-ai/deepseek-v4.1-flash-1017}
   depends_on: &ready
     migrate: { condition: service_completed_successfully }
     redis: { condition: service_healthy }

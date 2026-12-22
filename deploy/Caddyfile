@@ -3,6 +3,7 @@
 	admin off
 	grace_period 5s # when stopping, do not wait for live tracking streams to end
 	servers {
+		protocols h1 h2 # not HTTP/3, which needs a UDP port we keep closed
 		timeouts {
 			read_header 10s # drop clients that connect and then send nothing
 			idle 2m
