@@ -1,6 +1,6 @@
 # Architecture
 
-> **Status, 22 Dec 2026:** this is the design. No application code exists yet, and nothing here has been measured.
+> Status, 22 Dec 2026: built and tested on one laptop with Docker. The Google Cloud server described here doesn't exist yet.
 
 Tomato Live takes food orders, finds a rider for each one once the food is ready, and shows the customer where the rider is. Three rules must always hold:
 
@@ -87,6 +87,23 @@ The API and the workers are one Go program, started in different modes as separa
 
 We run enough copies to handle the busiest time, plus one spare, within the available CPU cores. We start with 2 API copies and 2 workers. That assumes one of each can handle the peak. A single Go process already uses every CPU core, so the second copy is mainly a backup in case one dies. Load tests will set the final number.
 
+## Where the code is
+
+`cmd/` holds the programs you can run. All application logic is in `internal/`, one folder per part.
+
+| Folder | What it does |
+|---|---|
+| `cmd/tomato` | Starts the backend as `api`, `worker` or `migrate` |
+| `cmd/simulate` | Simulator and load test |
+| `internal/dispatch` | Offers, accepting, releasing and the worker |
+| `internal/orders`, `internal/payments` | Order states and the payment webhook |
+| `internal/locations`, `internal/tracking` | Rider positions and live updates |
+| `internal/progress`, `internal/eta` | Where an order is now and when it should arrive. Tracking, payments and support all use these, so they can't disagree |
+| `internal/support` | AI answers, delay reasons and the operations endpoints |
+| `internal/auth`, `internal/ratelimit` | Login, roles and request limits |
+| `internal/web`, `internal/db`, `internal/config`, `internal/events`, `internal/live`, `internal/metrics` | Shared plumbing |
+| `internal/actors`, `internal/testkit` | Test users and test helpers |
+
 ## Life of an order
 
 ```mermaid
@@ -129,7 +146,7 @@ The cancel rules depend on how far the order has gotten. A customer can cancel u
 
 Payment counts only if the amount matches the order's total. If it doesn't, the order stays unpaid and operations is alerted.
 
-When payment succeeds, the first ETA is saved as `promised_at` and never changes. An order is late once its current ETA, or its actual delivery, is past that time.
+When payment succeeds, the first ETA is saved as `promised_at` and never changes. An order is late once its current ETA, or its actual delivery, is more than a minute past that time.
 
 ## How dispatch stays safe
 
@@ -138,6 +155,12 @@ When payment succeeds, the first ETA is saved as `promised_at` and never changes
 3. The worker locks the rider's row, checks capacity, reserves a slot and saves the offer in one transaction. A pending offer uses a slot, so a rider who accepts in time always has room.
 4. The rider has 30 seconds. Accept and expiry both lock the offer row, so only one can win. A late accept is refused and changes nothing.
 5. An order with no available rider keeps waiting. If nobody suitable is nearby, it is tried again 5 seconds later, so it doesn't block the orders behind it. A freed slot makes every waiting order due at once. An order whose offer expired keeps its place in line.
+
+Workers sleep until there is work to do. When an order starts waiting or a slot frees up, Postgres wakes them with `LISTEN/NOTIFY`. They also check every 5 seconds, in case a wake-up was lost.
+
+A worker handles waiting orders in passes, longest wait first. Orders woken during a pass wait for the next one. Without this, frequent wake-ups would keep restarting the line, and orders at the back might never get a turn.
+
+Every change locks the order first, then its offer, then the rider. Because every change takes the locks in the same order, two changes can't end up waiting for each other forever.
 
 The database backs this up with its own rules, so a bug in the code causes an error instead of a double assignment.
 
@@ -292,11 +315,26 @@ This table is used only while Redis is down.
 
 100 riders pinging every 5 seconds make 20 writes per second. Each ping overwrites the rider's last position in Redis, so the data doesn't grow, and nothing is written to Postgres. A lost ping is replaced 5 seconds later.
 
+Dispatch reads positions from Redis and from `rider_positions`, and uses the newer one for each rider. It needs no switch between them, even if only one API copy loses Redis.
+
+## Live tracking and ETA
+
+`GET /api/orders/:id/track` uses Server-Sent Events: the response stays open and the server keeps adding to it. When an order or a rider's position changes, Redis tells every API copy. The message only says that something changed. The API then reads the current state and sends that, so a lost or repeated message can't show the customer something wrong. Each stream also rereads the order every 10 seconds, or every 3 seconds while Redis is down.
+
+The ETA is the cooking time left, plus the expected wait for a rider, plus the ride. The ride is the straight-line distance times 1.3, at 20 km/h. If more orders are waiting than online riders have room for, the expected wait grows with the queue. An order counts as late once its ETA is more than a minute past the promised time.
+
+## AI support
+
+`POST /api/support/ask` lets Gemini look up one order through two functions in our code: its status and its delay reason. Neither accepts an order ID, so a question can't reach someone else's order. The status, ETA and delay reason in the reply always come from the database, and Gemini writes only the `answer` text.
+
+Before that text is sent, our code checks it. If it names a status the order doesn't have, or a number we didn't supply, the customer gets a plain answer built from the database. The same happens if Gemini fails or takes longer than 8 seconds. The check is strict on purpose, so it sometimes rejects a correct answer.
+
 ## When something fails
 
 | Failure | Response |
 |---|---|
 | A worker dies | Its unfinished changes roll back and another worker continues |
+| A worker freezes while holding a lock | Postgres ends its transaction after 10 seconds, and the other workers continue |
 | The API dies before replying | The client retries, and the idempotency key prevents a second order |
 | A webhook is repeated | It is ignored, by event ID |
 | A rider goes silent before pickup | Operations is alerted, and an admin can release the order |
@@ -305,6 +343,28 @@ This table is used only while Redis is down.
 | Gemini is down | Support returns a plain status from the database |
 | Postgres is down | New orders are refused |
 | The VM is down | Everything stops until it restarts |
+
+## Load tests
+
+Measured on 22 Dec 2026 on a laptop with 18 CPU threads, using `cmd/simulate`. The simulator ran on the same laptop, so these numbers don't predict how the Google Cloud server will perform. We will repeat the tests there.
+
+In the shortage test, deliveries take 50 seconds. Orders arrive faster than riders can take them, so a long queue builds up. During that test we killed one worker, then one API copy, then Redis, and started each again 20 to 30 seconds later.
+
+| | Normal load | Rider shortage with failures |
+|---|---:|---:|
+| Orders in 2 minutes | 300 | 500 |
+| Riders (capacity 2) | 100 | 80 |
+| Orders delivered | 300 | 500 |
+| Orders given to two riders | 0 | 0 |
+| Riders over capacity | 0 | 0 |
+| Late accepts that worked | 0 | 0 |
+| Server errors (5xx) | 0 | 0 |
+| Most orders waiting at once | not recorded | 233 |
+| `READY` to first offer, p95 | 0.03 s | 137 s, waiting for a free rider |
+| Place an order, p95 | 23 ms | 19 ms |
+| Accept an offer, p95 | 25 ms | 24 ms |
+| Rider ping to customer update, p95 | 7 ms | 1.2 s |
+| Average CPU, all containers | 70% of one core | 67% of one core |
 
 ## Trade-offs
 
@@ -319,7 +379,3 @@ This table is used only while Redis is down.
 | Prices from our menu | Prices in the request | A customer can't choose their own price | Clients must look up item IDs first |
 | One VM | Several machines | Simple, and long connections suit it | One point of failure |
 | Fixed number of copies | Autoscaling | On one VM the bill is the same either way | Spare capacity sits idle at quiet times |
-
-## Not decided yet
-
-- How to switch safely if only one API copy loses Redis
