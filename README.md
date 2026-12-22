@@ -10,7 +10,7 @@ When food is ready, Tomato Live offers the order to the nearest available rider.
 
 ## Stack
 
-Python with FastAPI, Postgres, Redis, Caddy, Gemini, Prometheus and Grafana, running in Docker on Google Cloud.
+Go, Postgres, Redis, Caddy, Gemini, Prometheus and Grafana, running in Docker on Google Cloud. The API uses Go's standard HTTP server with [Huma](https://huma.rocks). Huma checks incoming requests and generates the `/docs` page from the code.
 
 ## Features
 

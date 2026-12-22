@@ -24,7 +24,7 @@ flowchart TB
   subgraph VM["Our server: one Google Cloud machine in Mumbai"]
     direction TB
     CADDY["2. Front door (Caddy)<br/>keeps the connection secure<br/>and passes requests to the API"]
-    subgraph API["3. The API (Python, FastAPI). N copies for the busiest time + 1 spare, starting with 2 in total"]
+    subgraph API["3. The API (Go). N copies for the busiest time + 1 spare, starting with 2 in total"]
       direction TB
       CHECK["Entry check<br/>Who are you? Are you allowed?<br/>Are you sending too many requests?"]
       PMT["Payments<br/>checks that the message is genuine<br/>and ignores repeats"]
@@ -76,16 +76,16 @@ flowchart TB
 | Part | Job |
 |---|---|
 | Caddy | Handles HTTPS and passes requests to the API |
-| API (Python, FastAPI) | Checks login, role and rate limit, then handles orders, payments, locations, offers, tracking and support |
+| API (Go) | Checks login, role and rate limit, then handles orders, payments, locations, offers, tracking and support |
 | Dispatch workers | Find riders for ready orders, outside any HTTP request |
 | Postgres (Cloud SQL) | Permanent records, and the queue of orders waiting for a rider |
 | Redis | Current rider positions, live updates and rate-limit counters |
 | Gemini | Writes support answers from order data we look up |
 | Prometheus and Grafana | Metrics and charts |
 
-The API and the workers share one codebase but run as separate processes. All of it except Cloud SQL and Gemini runs in Docker on one Compute Engine VM in Mumbai.
+The API and the workers are one Go program, started in different modes as separate processes. Everything except Cloud SQL and Gemini runs in Docker on one Compute Engine VM in Mumbai.
 
-We run enough copies for the busiest time plus one spare, within the CPU cores available. We start with 2 API copies and 2 workers, which assumes one of each can carry the peak. Load tests will set the final number.
+We run enough copies to handle the busiest time, plus one spare, within the available CPU cores. We start with 2 API copies and 2 workers. That assumes one of each can handle the peak. A single Go process already uses every CPU core, so the second copy is mainly a backup in case one dies. Load tests will set the final number.
 
 ## Life of an order
 
@@ -96,8 +96,8 @@ flowchart TB
   PAID -->|"yes"| COOK["We save the promised delivery time<br/>The restaurant accepts the order<br/>and cooks the food"]
   COOK --> READY["The food is ready (READY)"] --> WAITING["The order waits for a rider<br/>It is never dropped"]
   WAITING --> CLAIM["A dispatch worker picks the order<br/>that has waited longest<br/>No other worker can take it too"]
-  CLAIM --> NEAR["Find the nearest riders who sent<br/>a location in the last 60 seconds<br/>The longer the wait, the wider we search, up to a limit"]
-  NEAR --> FOUND{"Is there a rider with room<br/>who hasn't had this offer yet?"}
+  CLAIM --> NEAR["Find the nearest riders who sent<br/>a location in the last 60 seconds<br/>We search within 3 km at first,<br/>then wider as the wait grows, up to 10 km"]
+  NEAR --> FOUND{"Is there a rider with room?<br/>Riders who already missed<br/>this order are asked last"}
 
   FOUND -->|"no: try again in 5 seconds<br/>and move on to the next order"| WAITING
   FOUND -->|"yes"| RES["Offer the order to that rider<br/>and hold a place for it<br/>so they can't go over their limit"]
@@ -125,6 +125,8 @@ flowchart TB
 
 An order is saved as `PLACED` before payment because the payment webhook refers to its ID. The restaurant can't see or accept it until payment succeeds. Unpaid orders are cancelled after 15 minutes.
 
+The cancel rules depend on how far the order has gotten. A customer can cancel until the restaurant accepts. A restaurant can cancel until the food is ready. An admin can cancel until the rider picks it up. After pickup, no one can cancel. If the order was paid, cancelling it alerts operations to refund it.
+
 Payment counts only if the amount matches the order's total. If it doesn't, the order stays unpaid and operations is alerted.
 
 When payment succeeds, the first ETA is saved as `promised_at` and never changes. An order is late once its current ETA, or its actual delivery, is past that time.
@@ -132,7 +134,7 @@ When payment succeeds, the first ETA is saved as `promised_at` and never changes
 ## How dispatch stays safe
 
 1. When an order becomes `READY`, its dispatch job is saved in the same transaction, so neither can exist without the other.
-2. A worker takes the longest-waiting order and asks Redis for the nearest riders seen in the last 60 seconds. The search radius grows with waiting time, up to a limit.
+2. A worker takes the order that has waited longest and asks Redis for the nearest riders seen in the last 60 seconds. The search starts within 3 km of the restaurant and grows by 1 km for every 15 seconds the order waits, up to 10 km. Riders who already let an offer for this order expire are asked last, after the others in range. A rider who is released from the order is never offered it again.
 3. The worker locks the rider's row, checks capacity, reserves a slot and saves the offer in one transaction. A pending offer uses a slot, so a rider who accepts in time always has room.
 4. The rider has 30 seconds. Accept and expiry both lock the offer row, so only one can win. A late accept is refused and changes nothing.
 5. An order with no available rider keeps waiting. If nobody suitable is nearby, it is tried again 5 seconds later, so it doesn't block the orders behind it. A freed slot makes every waiting order due at once. An order whose offer expired keeps its place in line.
@@ -308,6 +310,8 @@ This table is used only while Redis is down.
 
 | Choice | Instead of | Reason | Cost |
 |---|---|---|---|
+| Go | Python with FastAPI, Rust | Uses every CPU core from one process, handles many live connections, and is easier to learn than Rust | More code to write than Python |
+| Huma for requests and `/docs` | A hand-written OpenAPI file | The docs come from the code, so they stay in step with it | One more library to depend on |
 | One codebase | Microservices | Small app, one developer | The parts can't be deployed separately |
 | Queue in Postgres | Kafka | The order and its job are saved together | Adds load to the main database |
 | Postgres | MongoDB, DynamoDB | Transactions, row locks and uniqueness rules | Fixed columns, so changes need migrations |
@@ -318,6 +322,4 @@ This table is used only while Redis is down.
 
 ## Not decided yet
 
-- When a rider who let an offer expire can be offered that order again
-- Starting and maximum search radius
 - How to switch safely if only one API copy loses Redis
