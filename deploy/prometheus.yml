@@ -1,0 +1,9 @@
+# Every 5 seconds, read the numbers from each process.
+global:
+  scrape_interval: 5s
+  scrape_timeout: 4s
+
+scrape_configs:
+  - job_name: tomato
+    static_configs:
+      - targets: [api-1:9100, api-2:9100, worker-1:9100, worker-2:9100]
