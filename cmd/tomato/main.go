@@ -106,6 +106,7 @@ func runAPI(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, rdb *red
 	tracking.Register(api, hub)
 	support.Register(api, pool, store, support.Config{
 		Key: cfg.GeminiKey, SpareKey: cfg.GeminiKeySpare, Model: cfg.GeminiModel,
+		HiveKey: cfg.HiveKey, HiveModel: cfg.HiveModel,
 	})
 
 	server := &http.Server{

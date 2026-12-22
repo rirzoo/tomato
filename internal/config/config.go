@@ -23,6 +23,8 @@ type Config struct {
 	GeminiKey      string
 	GeminiKeySpare string // used only if Google rejects the first key
 	GeminiModel    string
+	HiveKey        string // the backup AI, used when Gemini fails; empty turns it off
+	HiveModel      string
 
 	OfferTTL      time.Duration // how long a rider has to accept
 	UnpaidTTL     time.Duration // when an unpaid order is cancelled
@@ -52,6 +54,8 @@ func Load() (Config, error) {
 		GeminiKey:      r.text("GEMINI_API_KEY", ""),
 		GeminiKeySpare: r.text("GEMINI_API_KEY_SPARE", ""),
 		GeminiModel:    r.text("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+		HiveKey:        r.text("HIVE_API_KEY", ""),
+		HiveModel:      r.text("HIVE_MODEL", "deepseek-ai/deepseek-v4.1-flash-1017"),
 		OfferTTL:       r.duration("OFFER_TTL", 30*time.Second),
 		UnpaidTTL:      r.duration("UNPAID_TTL", 15*time.Minute),
 		RadiusStartKm:  r.decimal("RADIUS_START_KM", 3),

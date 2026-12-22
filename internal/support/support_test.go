@@ -1,6 +1,7 @@
 package support
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -24,10 +25,11 @@ const (
 )
 
 type call struct {
-	key, body string
+	key, path, body string
 }
 
-// fakeGemini replies like Google's API and remembers what it was sent.
+// fakeGemini replies like Google's API and remembers what it was sent. The Hive
+// tests use it too, with Hive's kind of reply.
 type fakeGemini struct {
 	*httptest.Server
 	mu    sync.Mutex
@@ -45,9 +47,9 @@ func newFake(t *testing.T, reply func(w http.ResponseWriter, key string, round i
 	g := &fakeGemini{}
 	g.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		key := r.Header.Get("x-goog-api-key")
+		key := cmp.Or(r.Header.Get("x-goog-api-key"), r.Header.Get("Authorization"))
 		g.mu.Lock()
-		g.calls = append(g.calls, call{key, string(body)})
+		g.calls = append(g.calls, call{key, r.URL.Path, string(body)})
 		g.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		reply(w, key, strings.Count(string(body), `"functionResponse"`))

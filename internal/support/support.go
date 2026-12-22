@@ -1,8 +1,9 @@
 // Package support answers questions about orders and shows operations what
 // needs attention.
 //
-// Postgres decides every fact. Gemini only puts those facts into words, and its
-// answer is thrown away if it doesn't match them.
+// Postgres decides every fact. An AI only puts those facts into words, and its
+// answer is thrown away if it doesn't match them. Gemini is asked first, then
+// Hive, and if neither helps the answer is built from the database alone.
 package support
 
 import (
@@ -23,11 +24,21 @@ import (
 )
 
 type Config struct {
-	Key      string // empty: answers come straight from the database
+	Key      string // empty: Gemini is not used
 	SpareKey string // used only if Google rejects Key
 	Model    string
 	BaseURL  string // empty means Google; tests use a fake server
+
+	HiveKey   string // empty: there is no backup AI
+	HiveModel string
+	HiveURL   string // empty means Hive; tests use a fake server
 }
+
+// Variables only so tests can shorten them.
+var (
+	aiTimeout   = 8 * time.Second // for all AI calls of one question together
+	geminiShare = 4 * time.Second // Gemini's part of it when Hive is the backup
+)
 
 type askInput struct {
 	Body struct {
@@ -53,7 +64,7 @@ type askReply struct {
 }
 
 func Register(api huma.API, pool *pgxpool.Pool, store *locations.Store, cfg Config) {
-	ai := newGemini(cfg)
+	google, backup := newGemini(cfg), newHive(cfg)
 	huma.Register(api, auth.Only(huma.Operation{
 		OperationID: "ask-support", Method: http.MethodPost, Path: "/api/support/ask",
 		Summary: "Ask where an order is or why it is late", Tags: []string{"Support"},
@@ -78,12 +89,29 @@ func Register(api huma.API, pool *pgxpool.Pool, store *locations.Store, cfg Conf
 			OrderID: &f.OrderID, Status: &f.Status, ETA: f.ETA, Late: &f.Late, DelayReason: f.Reason, Source: "ai",
 		}
 		var ok bool
-		if reply.Answer, ok = ai.answer(ctx, in.Body.Question, f); !ok {
+		if reply.Answer, ok = askAI(ctx, google, backup, in.Body.Question, f); !ok {
 			reply.Answer, reply.Source = plainAnswer(f), "database"
 		}
 		return &askOutput{Body: reply}, nil
 	})
 	registerOps(api, pool, store)
+}
+
+// askAI tries Gemini, then Hive. It returns false if neither gave an answer we
+// can use. A provider without a key says no at once.
+func askAI(ctx context.Context, google *gemini, backup *hive, question string, f facts) (string, bool) {
+	ctx, cancel := context.WithTimeout(ctx, aiTimeout)
+	defer cancel()
+	geminiTime := aiTimeout
+	if backup.key != "" {
+		geminiTime = geminiShare // leave the rest for Hive
+	}
+	geminiCtx, cancelGemini := context.WithTimeout(ctx, geminiTime)
+	defer cancelGemini()
+	if text, ok := google.answer(geminiCtx, question, f); ok {
+		return text, true
+	}
+	return backup.answer(ctx, question, f)
 }
 
 // latestOrder picks the order a question is most likely about, or "".

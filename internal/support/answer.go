@@ -70,8 +70,8 @@ var india = time.FixedZone("IST", 5*3600+1800)
 
 func clock(t time.Time) string { return t.In(india).Format("3:04 PM") }
 
-// plainAnswer needs no AI. It is used without a key, when Gemini fails, and
-// when Gemini's answer can't be trusted.
+// plainAnswer needs no AI. It is used when neither Gemini nor Hive has a key,
+// works and gives an answer we can trust.
 func plainAnswer(f facts) string {
 	order := "This order "
 	if f.Asker == auth.Customer {
