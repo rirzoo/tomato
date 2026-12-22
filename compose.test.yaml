@@ -1,0 +1,15 @@
+# Throwaway Postgres and Redis for `go test`. Data lives in memory only.
+name: tomato-test
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment: { POSTGRES_USER: tomato, POSTGRES_PASSWORD: tomato }
+    command: postgres -c max_connections=300 -c fsync=off
+    tmpfs: /var/lib/postgresql/data
+    ports: ["127.0.0.1:55432:5432"]
+    healthcheck: { test: "pg_isready -h 127.0.0.1 -U tomato", interval: 1s, retries: 30 }
+  redis:
+    image: redis:7-alpine
+    command: redis-server --save ""
+    ports: ["127.0.0.1:56379:6379"]
+    healthcheck: { test: "redis-cli ping", interval: 1s, retries: 30 }
