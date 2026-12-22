@@ -1,6 +1,6 @@
 # Architecture
 
-> Status, 22 Dec 2026: built and tested on one laptop with Docker. The Google Cloud server described here doesn't exist yet.
+> Status, 23 Dec 2026: live on Google Cloud at https://34.93.207.63.sslip.io. The bare link opens the API docs.
 
 Tomato Live takes food orders, finds a rider for each one once the food is ready, and shows the customer where the rider is. Three rules must always hold:
 
@@ -40,7 +40,7 @@ flowchart TB
   end
 
   PG["6. Permanent records (Postgres)<br/>users, menus, orders, payments, riders, offers,<br/>orders waiting for a rider<br/>and the history of each order"]
-  GEM["Gemini<br/>writes the support answers"]
+  GEM["Gemini<br/>writes the support answers<br/>(DeepSeek on Hive is the backup)"]
 
   CUST --> CADDY
   REST --> CADDY
@@ -80,10 +80,10 @@ flowchart TB
 | Dispatch workers | Find riders for ready orders, outside any HTTP request |
 | Postgres (Cloud SQL) | Permanent records, and the queue of orders waiting for a rider |
 | Redis | Current rider positions, live updates and rate-limit counters |
-| Gemini | Writes support answers from order data we look up |
+| Gemini | Writes support answers from order data we look up. DeepSeek on Hive is the backup |
 | Prometheus and Grafana | Metrics and charts |
 
-The API and the workers are one Go program, started in different modes as separate processes. Everything except Cloud SQL and Gemini runs in Docker on one Compute Engine VM in Mumbai.
+The API and the workers are one Go program, started in different modes as separate processes. Everything except Cloud SQL, Gemini and Hive runs in Docker on one Compute Engine VM in Mumbai.
 
 We run enough copies to handle the busiest time, plus one spare, within the available CPU cores. We start with 2 API copies and 2 workers. That assumes one of each can handle the peak. A single Go process already uses every CPU core, so the second copy is mainly a backup in case one dies. Load tests will set the final number.
 
@@ -327,7 +327,9 @@ The ETA is the cooking time left, plus the expected wait for a rider, plus the r
 
 `POST /api/support/ask` lets Gemini look up one order through two functions in our code: its status and its delay reason. Neither accepts an order ID, so a question can't reach someone else's order. The status, ETA and delay reason in the reply always come from the database, and Gemini writes only the `answer` text.
 
-Before that text is sent, our code checks it. If it names a status the order doesn't have, or a number we didn't supply, the customer gets a plain answer built from the database. The same happens if Gemini fails or takes longer than 8 seconds. The check is strict on purpose, so it sometimes rejects a correct answer.
+Before that text is sent, our code checks it. If it names a status the order doesn't have, or a number we didn't supply, the customer gets a plain answer built from the database. The check is strict on purpose, so it sometimes rejects a correct answer.
+
+If Gemini fails, runs out of its free limit, or gives an answer that fails our check, the question goes to DeepSeek. A company called Hive runs that model. Our code runs both lookups itself and sends the results with the question, because Hive doesn't document function calling for this model. The same check applies to its answer. When Hive is set up, Gemini gets 4 of the 8 seconds and Hive gets the rest. If neither gives a usable answer, the customer gets the plain one from the database. Without a Hive key, Gemini has the full 8 seconds and there is no backup.
 
 ## When something fails
 
@@ -340,13 +342,21 @@ Before that text is sent, our code checks it. If it names a status the order doe
 | A rider goes silent before pickup | Operations is alerted, and an admin can release the order |
 | A rider goes silent after pickup | Operations contacts the rider, who has the food |
 | Redis is down | Positions go to `rider_positions` in Postgres and dispatch keeps the same rules. Rate limiting is off |
-| Gemini is down | Support returns a plain status from the database |
+| Gemini and Hive are both down | Support returns a plain status from the database |
 | Postgres is down | New orders are refused |
 | The VM is down | Everything stops until it restarts |
 
+## On Google Cloud
+
+`infra/` describes the server in Terraform, which creates it from text files: the network, one VM, the Postgres database, a budget alert and an uptime check. The database has no public address. Only ports 80 and 443 are open to the internet. SSH goes through Google's login.
+
+`deploy/deploy.sh` builds the image on the laptop, copies it to the VM and starts it. Each release keeps its own folder on the VM, so going back to an earlier one takes a single command. Database changes are not undone, so a migration should only add things.
+
+Docker starts with the VM and brings the containers back, so after a reboot nobody has to start anything. The web address comes from sslip.io, a free service that turns an IP address into a name. That lets Caddy get a normal HTTPS certificate without us buying a domain. If sslip.io goes down, the address stops working.
+
 ## Load tests
 
-Measured on 22 Dec 2026 on a laptop with 18 CPU threads, using `cmd/simulate`. The simulator ran on the same laptop, so these numbers don't predict how the Google Cloud server will perform. We will repeat the tests there.
+We measured on 23 Dec 2026 against the live server, using `cmd/simulate` on a laptop. The server has 2 CPUs and 8 GB of memory. The database has 1 CPU and 3.75 GB. Times include the internet trip, about 30 ms. The server alone answers 95% of pings within 5 ms, and 95% of new orders and accepts within 10 ms.
 
 In the shortage test, deliveries take 50 seconds. Orders arrive faster than riders can take them, so a long queue builds up. During that test we killed one worker, then one API copy, then Redis, and started each again 20 to 30 seconds later.
 
@@ -359,12 +369,14 @@ In the shortage test, deliveries take 50 seconds. Orders arrive faster than ride
 | Riders over capacity | 0 | 0 |
 | Late accepts that worked | 0 | 0 |
 | Server errors (5xx) | 0 | 0 |
-| Most orders waiting at once | not recorded | 233 |
-| `READY` to first offer, p95 | 0.03 s | 137 s, waiting for a free rider |
-| Place an order, p95 | 23 ms | 19 ms |
-| Accept an offer, p95 | 25 ms | 24 ms |
-| Rider ping to customer update, p95 | 7 ms | 1.2 s |
-| Average CPU, all containers | 70% of one core | 67% of one core |
+| Most orders waiting at once | 0 | 233 |
+| `READY` to first offer, p95 | 0.02 s | 135 s, waiting for a free rider |
+| Place an order, p95 | 38 ms | 42 ms |
+| Accept an offer, p95 | 39 ms | 43 ms |
+| Rider ping to customer update, p95 | 35 ms | 1.2 s |
+| Average server CPU | 21% | 19% |
+
+We also rebooted the server. It came back on its own 33 seconds after it went down. Going back to an earlier release took 11 seconds.
 
 ## Trade-offs
 
@@ -379,3 +391,5 @@ In the shortage test, deliveries take 50 seconds. Orders arrive faster than ride
 | Prices from our menu | Prices in the request | A customer can't choose their own price | Clients must look up item IDs first |
 | One VM | Several machines | Simple, and long connections suit it | One point of failure |
 | Fixed number of copies | Autoscaling | On one VM the bill is the same either way | Spare capacity sits idle at quiet times |
+| sslip.io name | Buying a domain | Free, and a normal certificate works | Depends on someone else's DNS service |
+| Building the image on the laptop | Building on the VM | The live service keeps its CPU | A release needs the laptop |

@@ -4,13 +4,13 @@ A backend for food-order dispatch and live rider tracking, built for Round 2 of 
 
 When food is ready, Tomato Live offers the order to the nearest available rider. If the rider doesn't accept within 30 seconds, it moves to the next one. An order never goes to two riders, a rider never goes over capacity, and the customer follows the rider live with an ETA.
 
-> Status, 22 Dec 2026: the backend is built and runs on one machine with Docker. There is no live link yet.
+> Status, 23 Dec 2026: live at https://34.93.207.63.sslip.io, running on Google Cloud.
 
 [ARCHITECTURE.md](ARCHITECTURE.md) has the diagrams, data model and trade-offs.
 
 ## Stack
 
-Go, Postgres, Redis, Caddy, Gemini, Prometheus and Grafana, running in Docker on Google Cloud. The API uses Go's standard HTTP server with [Huma](https://huma.rocks). Huma checks incoming requests and generates the `/docs` page from the code.
+Go, Postgres, Redis, Caddy, Gemini (with DeepSeek on Hive as the backup), Prometheus and Grafana, running in Docker on Google Cloud. The API uses Go's standard HTTP server with [Huma](https://huma.rocks). Huma checks incoming requests and generates the `/docs` page from the code.
 
 ## Features
 
@@ -74,13 +74,35 @@ cp .env.example .env
 docker compose up --build
 ```
 
-`.env.example` explains how to generate each secret. The Gemini key is optional: without it, support answers come straight from the database.
+`.env.example` explains how to generate each secret. The Gemini and Hive keys are optional: without either, support answers come straight from the database.
 
 | Address | What is there |
 |---|---|
 | http://127.0.0.1:8080/docs | Interactive API docs |
 | http://127.0.0.1:8080/health | Whether Postgres and Redis are up |
 | http://127.0.0.1:3000 | Grafana charts. User `admin`, password `GRAFANA_PASSWORD` from `.env` |
+
+## Run it on Google Cloud
+
+You need `gcloud`, Terraform, Docker, and a Google Cloud project with billing turned on. This costs money: about ₹16,100 for 23 December to 31 January.
+
+1. Copy `infra/terraform.tfvars.example` to `infra/terraform.tfvars` and fill it in.
+2. Create the server and database:
+
+   ```bash
+   cd infra
+   export GOOGLE_OAUTH_ACCESS_TOKEN=$(gcloud auth print-access-token)
+   export TF_VAR_db_password=...   # the same as POSTGRES_PASSWORD in .env.cloud
+   terraform init
+   terraform apply
+   ```
+
+3. Copy `.env.example` to `.env.cloud`, fill it in, and add the settings listed at the top of `deploy/deploy.sh`.
+4. Release the code:
+
+   ```bash
+   deploy/deploy.sh
+   ```
 
 ## Demo logins
 
