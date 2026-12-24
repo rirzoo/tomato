@@ -63,7 +63,7 @@ The contest brief does not fix the order body. Ours is:
 
 Item IDs come from the restaurant's menu, and the server sets the prices. `dropoff` is optional if the customer has a home address. Totals and payment amounts are in rupees.
 
-Every error has the same shape: `{"error": {"code", "message", "details"}}`.
+Every error has the same shape: `{"error": {"code", "message", "details", "retryable"}}`. `retryable` is true when the same request may succeed later, such as after too many requests or a problem on our side.
 
 ## Setup
 

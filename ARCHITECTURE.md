@@ -112,12 +112,12 @@ flowchart TB
   PAID -->|"no"| CANCEL["The order is cancelled<br/>If payment comes later, the team refunds it"]
   PAID -->|"yes"| COOK["We save the promised delivery time<br/>The restaurant accepts the order<br/>and cooks the food"]
   COOK --> READY["The food is ready (READY)"] --> WAITING["The order waits for a rider<br/>It is never dropped"]
-  WAITING --> CLAIM["A dispatch worker picks the order<br/>that has waited longest<br/>No other worker can take it too"]
+  WAITING --> CLAIM["A dispatch worker looks up the order<br/>that has waited longest"]
   CLAIM --> NEAR["Find the nearest riders who sent<br/>a location in the last 60 seconds<br/>We search within 3 km at first,<br/>then wider as the wait grows, up to 10 km"]
   NEAR --> FOUND{"Is there a rider with room?<br/>Riders who already missed<br/>this order are asked last"}
 
   FOUND -->|"no: try again in 5 seconds<br/>and move on to the next order"| WAITING
-  FOUND -->|"yes"| RES["Offer the order to that rider<br/>and hold a place for it<br/>so they can't go over their limit"]
+  FOUND -->|"yes"| RES["Lock the order and check it again,<br/>so no other worker can take it too<br/>Offer it to that rider and hold a place<br/>so they can't go over their limit"]
   RES --> WAIT{"Does the rider accept<br/>or does time run out?"}
 
   WAIT -->|"rider accepts"| LOCK{"Is the offer still open<br/>and less than 30 seconds old?"}
@@ -146,13 +146,15 @@ The cancel rules depend on how far the order has gotten. A customer can cancel u
 
 Payment counts only if the amount matches the order's total. If it doesn't, the order stays unpaid and operations is alerted.
 
+The payment webhook's `X-Signature` header can hold several `v1` signatures. One correct signature is enough. A payment provider that is changing its secret signs with both the old and the new secret.
+
 When payment succeeds, the first ETA is saved as `promised_at` and never changes. An order is late once its current ETA, or its actual delivery, is more than a minute past that time.
 
 ## How dispatch stays safe
 
 1. When an order becomes `READY`, its dispatch job is saved in the same transaction, so neither can exist without the other.
-2. A worker takes the order that has waited longest and asks Redis for the nearest riders seen in the last 60 seconds. The search starts within 3 km of the restaurant and grows by 1 km for every 15 seconds the order waits, up to 10 km. Riders who already let an offer for this order expire are asked last, after the others in range. A rider who is released from the order is never offered it again.
-3. The worker locks the rider's row, checks capacity, reserves a slot and saves the offer in one transaction. A pending offer uses a slot, so a rider who accepts in time always has room.
+2. A worker takes the order that has waited longest and asks Redis for the nearest riders seen in the last 60 seconds. It holds no locks during the search, so a slow search can't block an accept or a cancellation. The search starts within 3 km of the restaurant and grows by 1 km for every 15 seconds the order waits, up to 10 km. Riders who already let an offer for this order expire are asked last, after the others in range. A rider who is released from the order is never offered it again.
+3. The worker then opens one short transaction. In it, the worker locks the order, checks that it still needs a rider, checks the rider's capacity, reserves a slot, and saves the offer. If the search result was out of date, the worst case is one wasted try. A pending offer uses a slot, so a rider who accepts in time always has room.
 4. The rider has 30 seconds. Accept and expiry both lock the offer row, so only one can win. A late accept is refused and changes nothing.
 5. An order with no available rider keeps waiting. If nobody suitable is nearby, it is tried again 5 seconds later, so it doesn't block the orders behind it. A freed slot makes every waiting order due at once. An order whose offer expired keeps its place in line.
 
@@ -163,6 +165,8 @@ A worker handles waiting orders in passes, longest wait first. Orders woken duri
 Every change locks the order first, then its offer, then the rider. Because every change takes the locks in the same order, two changes can't end up waiting for each other forever.
 
 The database backs this up with its own rules, so a bug in the code causes an error instead of a double assignment.
+
+Every 30 seconds, each worker also checks the result. One query looks for broken rules: orders with two live offers, riders over capacity, wrong slot counts, unpaid orders that moved, ready orders that nobody is handling, and offers that are long overdue. The count is on the Grafana dashboard and must always be 0. A broken rule is also written to the log. Nothing is repaired automatically. A person should see what happened first.
 
 ## Data model
 
@@ -321,6 +325,8 @@ Dispatch reads positions from Redis and from `rider_positions`, and uses the new
 
 `GET /api/orders/:id/track` uses Server-Sent Events: the response stays open and the server keeps adding to it. When an order or a rider's position changes, Redis tells every API copy. The message only says that something changed. The API then reads the current state and sends that, so a lost or repeated message can't show the customer something wrong. Each stream also rereads the order every 10 seconds, or every 3 seconds while Redis is down.
 
+Status changes are never skipped. If an order is picked up and delivered before the stream reads it again, the customer gets both updates, in order. Each update carries the number of the last status event. When a client reconnects, it sends that number in the `Last-Event-ID` header (browsers do this on their own), and the server first sends the status changes it missed. Positions are not replayed, since only the latest one matters. Each stream also gets its own random reconnect delay, between 0.5 and 3 seconds, so customers don't all return at the same moment after a restart.
+
 The ETA is the cooking time left, plus the expected wait for a rider, plus the ride. The ride is the straight-line distance times 1.3, at 20 km/h. If more orders are waiting than online riders have room for, the expected wait grows with the queue. An order counts as late once its ETA is more than a minute past the promised time.
 
 ## AI support
@@ -345,6 +351,8 @@ If Gemini fails, runs out of its free limit, or gives an answer that fails our c
 | Gemini and Hive are both down | Support returns a plain status from the database |
 | Postgres is down | New orders are refused |
 | The VM is down | Everything stops until it restarts |
+
+The API writes one log line per request, with the path, status, and time taken. Successful location pings, offer checks, and health checks are left out, because they repeat every few seconds and would bury everything else.
 
 ## On Google Cloud
 
@@ -388,6 +396,7 @@ We also rebooted the server. It came back on its own 33 seconds after it went do
 | Queue in Postgres | Kafka | The order and its job are saved together | Adds load to the main database |
 | Postgres | MongoDB, DynamoDB | Transactions, row locks and uniqueness rules | Fixed columns, so changes need migrations |
 | Stored `slots_in_use` | Counting offers each time | The database can enforce capacity | Every path that frees a slot must update it exactly once |
+| Longest wait first | Closest of the 10 longest-waiting orders | Easy to explain and fair. In 6 paired load tests, the other rule cut the average wait by less than 4%, because a rider with two orders must finish the first one anyway | With riders who carry one order, the other rule would cut the wait by 11 to 22% |
 | Prices from our menu | Prices in the request | A customer can't choose their own price | Clients must look up item IDs first |
 | One VM | Several machines | Simple, and long connections suit it | One point of failure |
 | Fixed number of copies | Autoscaling | On one VM the bill is the same either way | Spare capacity sits idle at quiet times |
