@@ -130,6 +130,8 @@ func TestBadSignatures(t *testing.T) {
 		"no signature":        {body, stamp, "bad_signature"},
 		"empty signature":     {body, stamp + ",v1=", "bad_signature"},
 		"not hex":             {body, stamp + ",v1=zz", "bad_signature"},
+		"two wrong ones":      {body, stamp + ",v1=00,v1=11", "bad_signature"},
+		"another version":     {body, stamp + ",v0=" + strings.TrimPrefix(mac, "v1="), "bad_signature"},
 		"cut short":           {body, good[:len(good)-2], "bad_signature"},
 		"time not a number":   {body, "t=soon," + mac, "bad_signature"},
 		"garbage":             {body, "hello", "bad_signature"},
@@ -146,6 +148,14 @@ func TestBadSignatures(t *testing.T) {
 		t.Error("a rejected webhook paid for the order")
 	}
 	s.wantHistory(order, "", 0)
+
+	// While a provider changes its secret, it sends two signatures.
+	other := s.unpaid()
+	body2 := event("evt_two_signatures", other, "100")
+	stamp, mac, _ = strings.Cut(payments.Sign(secret, now, []byte(body2)), ",")
+	if status, reply := s.sendSigned(body2, stamp+",v1=00,"+mac+",v0=old"); status != 200 || !s.isPaid(other) {
+		t.Errorf("two signatures, one good: want 200, got %d %v", status, reply)
+	}
 
 	// A clock that is a little off is fine.
 	if status, reply := s.sendSigned(body, payments.Sign(secret, now.Add(-4*time.Minute), []byte(body))); status != 200 {

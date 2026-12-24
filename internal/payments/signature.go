@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -31,20 +32,32 @@ func mac(secret, t string, body []byte) []byte {
 	return h.Sum(nil)
 }
 
-// verify checks a header of the form "t=<unix seconds>,v1=<hex>".
+// verify checks a header of the form "t=<unix seconds>,v1=<hex>". There may be
+// several v1 parts, and one good one is enough: a provider that is changing its
+// secret signs with both the old and the new. Other parts are ignored.
 func verify(secret, header string, body []byte) error {
 	bad := web.Fail(http.StatusUnauthorized, "bad_signature", "The X-Signature header is missing or wrong.")
-	first, second, _ := strings.Cut(header, ",")
-	t, hasTime := strings.CutPrefix(first, "t=")
-	v1, hasMAC := strings.CutPrefix(strings.TrimSpace(second), "v1=")
-	seconds, timeErr := strconv.ParseInt(t, 10, 64)
-	got, hexErr := hex.DecodeString(v1)
-	if !hasTime || !hasMAC || timeErr != nil || hexErr != nil {
+	var t string
+	var signatures []string
+	for part := range strings.SplitSeq(header, ",") {
+		switch name, value, _ := strings.Cut(strings.TrimSpace(part), "="); name {
+		case "t":
+			t = value
+		case "v1":
+			signatures = append(signatures, value)
+		}
+	}
+	seconds, err := strconv.ParseInt(t, 10, 64)
+	if err != nil {
 		return bad
 	}
-	// hmac.Equal always takes the same time. An ordinary comparison stops at the
-	// first wrong byte, which lets an attacker guess the signature bit by bit.
-	if !hmac.Equal(got, mac(secret, t, body)) {
+	want := mac(secret, t, body)
+	if !slices.ContainsFunc(signatures, func(v1 string) bool {
+		got, err := hex.DecodeString(v1)
+		// hmac.Equal always takes the same time. An ordinary comparison stops at the
+		// first wrong byte, which lets an attacker guess the signature bit by bit.
+		return err == nil && hmac.Equal(got, want)
+	}) {
 		return bad
 	}
 	if age := time.Since(time.Unix(seconds, 0)); age > maxAge || age < -maxAge {

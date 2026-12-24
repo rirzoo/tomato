@@ -60,11 +60,11 @@
 		@too_big expression {err.status_code} == 413
 		handle @too_big {
 			header Content-Type application/json
-			respond `{"error":{"code":"body_too_large","message":"The request body must be under 1 MB.","details":[]}}`
+			respond `{"error":{"code":"body_too_large","message":"The request body must be under 1 MB.","details":[],"retryable":false}}`
 		}
 		handle {
 			header Content-Type application/json
-			respond `{"error":{"code":"unavailable","message":"The service is not reachable right now. Please try again.","details":[]}}`
+			respond `{"error":{"code":"unavailable","message":"The service is not reachable right now. Please try again.","details":[],"retryable":true}}`
 		}
 	}
 }
