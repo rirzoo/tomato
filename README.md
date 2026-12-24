@@ -224,6 +224,6 @@ I built this with Claude Code, Anthropic's coding assistant. It wrote nearly all
 **Where the AI was wrong, or its idea didn't hold up**
 
 - Its simulator gave every ride the same length, so it couldn't show whether a matching rule was better. We made rides depend on distance.
-- We tested a smarter matching rule that gives a freed rider the closest of the 10 oldest orders. It cut the average wait by less than 4%, and the longest wait often grew, so we left it out.
+- We tested a smarter matching rule that gives a freed rider the closest of the 10 oldest orders. It cut the average wait by less than 5%, and the longest wait often grew, so we left it out.
 - Its first version of resumable tracking could lose a status update if a database read failed. It was rewritten to try again.
 - The first map on the demo page showed "API key required" instead of streets. The tests had passed. Only a screenshot showed the problem.

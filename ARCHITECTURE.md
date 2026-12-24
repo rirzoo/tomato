@@ -1,12 +1,14 @@
 # Architecture
 
-> Status, 23 Dec 2026: live on Google Cloud at https://34.93.207.63.sslip.io. The bare link opens the API docs.
+> Status, 25 Dec 2026: live on Google Cloud at https://34.93.207.63.sslip.io. The bare link opens a demo page, and `/docs` has the API. [README.md](README.md) covers setup, test logins and feature status.
 
 Tomato Live takes food orders, finds a rider for each one once the food is ready, and shows the customer where the rider is. Three rules must always hold:
 
 - an order never goes to two riders
 - a rider never holds more orders than their capacity
 - the customer sees live rider movement and an ETA
+
+**Contents:** [Overview](#overview) · [Where the code is](#where-the-code-is) · [Life of an order](#life-of-an-order) · [How dispatch stays safe](#how-dispatch-stays-safe) · [Data model](#data-model) · [Rider locations](#rider-locations) · [Live tracking and ETA](#live-tracking-and-eta) · [Demo page](#demo-page) · [AI support](#ai-support) · [When something fails](#when-something-fails) · [On Google Cloud](#on-google-cloud) · [Load tests](#load-tests) · [If Tomato grew](#if-tomato-grew) · [Trade-offs](#trade-offs)
 
 ## Overview
 
@@ -24,7 +26,7 @@ flowchart TB
   subgraph VM["Our server: one Google Cloud machine in Mumbai"]
     direction TB
     CADDY["2. Front door (Caddy)<br/>keeps the connection secure<br/>and passes requests to the API"]
-    subgraph API["3. The API (Go). N copies for the busiest time + 1 spare, starting with 2 in total"]
+    subgraph API["3. The API (Go), 2 copies: one can carry the load, the other is the spare"]
       direction TB
       CHECK["Entry check<br/>Who are you? Are you allowed?<br/>Are you sending too many requests?"]
       PMT["Payments<br/>checks that the message is genuine<br/>and ignores repeats"]
@@ -34,7 +36,7 @@ flowchart TB
       TRK["Live tracking<br/>shows the customer where the rider is<br/>and when to expect the food"]
       SUP["AI support<br/>answers questions using<br/>real order data"]
     end
-    WORK["4. Dispatch workers<br/>N for the busiest time + 1 spare,<br/>starting with 2 in total<br/>They find a rider for each ready order,<br/>starting with the one waiting longest"]
+    WORK["4. Dispatch workers, 2 copies:<br/>one can carry the load, the other is the spare<br/>They find a rider for each ready order,<br/>starting with the one waiting longest"]
     REDIS["5. Fast, short-lived data (Redis)<br/>where riders are now, live updates<br/>and request counts"]
     MON["7. Monitoring (Prometheus, Grafana)<br/>charts of speed, waiting times<br/>and server load"]
   end
@@ -85,7 +87,7 @@ flowchart TB
 
 The API and the workers are one Go program, started in different modes as separate processes. Everything except Cloud SQL, Gemini and Hive runs in Docker on one Compute Engine VM in Mumbai.
 
-We run enough copies to handle the busiest time, plus one spare, within the available CPU cores. We start with 2 API copies and 2 workers. That assumes one of each can handle the peak. A single Go process already uses every CPU core, so the second copy is mainly a backup in case one dies. Load tests will set the final number.
+We run 2 API copies and 2 workers. A single Go process can already use every CPU core, so the second copy is there in case the first one dies. The load tests support this: we killed one copy during the busiest test, and the other carried the load alone until it was back.
 
 ## Where the code is
 
@@ -104,6 +106,7 @@ We run enough copies to handle the busiest time, plus one spare, within the avai
 | `internal/auth`, `internal/ratelimit` | Login, roles and request limits |
 | `internal/web`, `internal/db`, `internal/config`, `internal/events`, `internal/live`, `internal/metrics` | Shared plumbing |
 | `internal/actors`, `internal/testkit` | Test users and test helpers |
+| `deploy`, `infra` | Release script, Caddy and Grafana settings, and the Google Cloud setup in Terraform |
 
 ## Life of an order
 
@@ -171,18 +174,34 @@ Every 30 seconds, each worker also checks the result. One query looks for broken
 
 ## Data model
 
-| Table | Holds | Columns |
-|---|---|---|
-| `users` | Logins, roles and names | Below |
-| `restaurants` | Location and expected cooking time | Below |
-| `menu_items` | What each restaurant sells, with prices | Below |
-| `riders` | Capacity and slots in use | Below |
-| `orders` | Status, items, total, assigned rider | Below |
-| `offers` | Which rider was offered which order, and the result | Below |
-| `payments` | Webhook events already handled | Below |
-| `dispatch_jobs` | Orders waiting for a rider | Below |
-| `order_events` | The timeline of each order | Below |
-| `rider_positions` | Latest position per rider, used only while Redis is down | Below |
+| Table | Holds |
+|---|---|
+| `users` | Logins, roles and names |
+| `restaurants` | Location and expected cooking time |
+| `menu_items` | What each restaurant sells, with prices |
+| `riders` | Capacity and slots in use |
+| `orders` | Status, items, total, assigned rider |
+| `offers` | Which rider was offered which order, and the result |
+| `payments` | Webhook events already handled |
+| `dispatch_jobs` | Orders waiting for a rider |
+| `order_events` | The timeline of each order |
+| `rider_positions` | Latest position per rider, used only while Redis is down |
+
+```mermaid
+erDiagram
+  users ||--o| riders : "is a"
+  users ||--o| restaurants : "is a"
+  restaurants ||--o{ menu_items : sells
+  users ||--o{ orders : places
+  restaurants ||--o{ orders : cooks
+  riders |o--o{ orders : delivers
+  orders ||--o| dispatch_jobs : "waits as"
+  orders ||--o{ offers : "is offered in"
+  riders ||--o{ offers : receives
+  orders ||--o{ payments : "is paid by"
+  orders ||--o{ order_events : "has a timeline of"
+  riders ||--o| rider_positions : "is at"
+```
 
 ### `orders`
 
@@ -395,6 +414,18 @@ The one server error was a single rider ping, most likely at the moment we kille
 
 We also rebooted the server. It came back on its own 33 seconds after it went down. Going back to an earlier release took 11 seconds.
 
+## If Tomato grew
+
+The brief speaks of 50,000 orders a day, which is about 35 a minute on average. The shortage test placed 250 a minute at 18% CPU, so today's setup has room. We would change these things in this order:
+
+| When | Change |
+|---|---|
+| One server is no longer safe enough | Several API servers behind a load balancer, and a Redis with a standby copy. The API copies already share nothing in memory, so they can run on different machines |
+| Location pings use most of the Redis time | Collect pings for a moment and save them in one step. Only the latest position matters, so nothing is lost |
+| One city becomes many | A separate setup per city. A rider in Pune never delivers in Delhi, so cities don't need to share a queue |
+| The queue slows down the main database | Move the queue to its own service, such as NATS. This costs us saving the order and its job together, so it comes late |
+| Arrival times are often wrong | Correct them with the real times of past trips |
+
 ## Trade-offs
 
 | Choice | Instead of | Reason | Cost |
@@ -405,7 +436,7 @@ We also rebooted the server. It came back on its own 33 seconds after it went do
 | Queue in Postgres | Kafka | The order and its job are saved together | Adds load to the main database |
 | Postgres | MongoDB, DynamoDB | Transactions, row locks and uniqueness rules | Fixed columns, so changes need migrations |
 | Stored `slots_in_use` | Counting offers each time | The database can enforce capacity | Every path that frees a slot must update it exactly once |
-| Longest wait first | Closest of the 10 longest-waiting orders | Easy to explain and fair. In 6 paired load tests, the other rule cut the average wait by less than 4%, because a rider with two orders must finish the first one anyway | With riders who carry one order, the other rule would cut the wait by 11 to 22% |
+| Longest wait first | Closest of the 10 longest-waiting orders | Easy to explain and fair. In 6 paired load tests, the other rule cut the average wait by less than 5%, because a rider with two orders must finish the first one anyway | With riders who carry one order, the other rule would cut the wait by 11 to 22% |
 | Prices from our menu | Prices in the request | A customer can't choose their own price | Clients must look up item IDs first |
 | Plain HTML, CSS and JavaScript for the demo page | Next.js or React | One screen, no build step, nothing extra to run | A bigger site would be harder to manage this way |
 | One VM | Several machines | Simple, and long connections suit it | One point of failure |
