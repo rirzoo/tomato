@@ -8,7 +8,10 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"math/rand/v2"
 	"net/http"
+	"slices"
+	"strconv"
 	"time"
 
 	"github.com/danielgtaylor/huma/v2"
@@ -53,10 +56,14 @@ func newUpdate(p progress.Progress) update {
 }
 
 type trackInput struct {
-	ID string `path:"id" format:"uuid" minLength:"36" maxLength:"36" doc:"Order ID"`
+	ID     string `path:"id" format:"uuid" minLength:"36" maxLength:"36" doc:"Order ID"`
+	LastID string `header:"Last-Event-ID" doc:"After a disconnect, the last id you received. Status changes you missed are sent first. Browsers do this by themselves"`
 }
 
-const example = `event: update
+const example = `retry: 1840
+
+id: 5021
+event: update
 data: {"order_id":"7b0e4a52-6a0b-4c1e-9a59-0d2f5a3f1c11","status":"PICKED_UP","rider":{"id":"c2a7c1de-93f4-4b38-8a43-5a3c8ab0f001","lat":12.9801,"lng":77.5946,"seen_at":"2026-12-22T10:15:04Z"},"eta":"2026-12-22T10:21:30Z","eta_minutes":7,"promised_at":"2026-12-22T10:30:00Z","late":false}
 
 : ping
@@ -69,6 +76,7 @@ func Register(api huma.API, h *Hub) {
 		Summary: "Watch my order live (SSE)", Tags: []string{"Orders"},
 		Description: "Server-Sent Events: the reply stays open and the server keeps adding to it. " +
 			"The current state arrives at once, then one `update` event for every change of status, rider position or ETA. " +
+			"No status is skipped, even if two follow each other at once. " +
 			"Lines starting with `:` only keep the connection alive. " +
 			"The stream ends after `DELIVERED` or `CANCELLED`.\n\n" +
 			"Try it with `curl -N -H \"Authorization: Bearer <token>\" <server>/api/orders/<id>/track`.",
@@ -97,14 +105,14 @@ func Register(api huma.API, h *Hub) {
 		}
 		return &huma.StreamResponse{Body: func(hctx huma.Context) {
 			_, w := humago.Unwrap(hctx)
-			h.stream(hctx.Context(), w, orderID)
+			h.stream(hctx.Context(), w, orderID, in.LastID)
 		}}, nil
 	})
 }
 
 // stream sends the order's state until it is final, the client leaves or the
 // server shuts down.
-func (h *Hub) stream(ctx context.Context, w http.ResponseWriter, orderID string) {
+func (h *Hub) stream(ctx context.Context, w http.ResponseWriter, orderID, lastID string) {
 	h.open.Add(1)
 	defer h.open.Add(-1)
 
@@ -133,9 +141,39 @@ func (h *Hub) stream(ctx context.Context, w http.ResponseWriter, orderID string)
 
 	heartbeat := time.NewTicker(h.heartbeat)
 	defer heartbeat.Stop()
+	// If the server stops, every client reconnects. Different delays keep them
+	// from all coming back in the same moment.
+	if send(fmt.Sprintf("retry: %d\n\n", 500+rand.IntN(2500))) != nil {
+		return
+	}
+	// seen is the last status event this client got. Without a usable ID it is a
+	// new client, who starts from the current status and not from the beginning.
+	seen, _ := strconv.ParseInt(lastID, 10, 64)
+	isNew := seen <= 0
+	status := ""
 	var last []byte
+	show := func(u update) bool {
+		data, err := json.Marshal(u)
+		if err != nil {
+			slog.Error("tracking could not encode the order", "order", orderID, "error", err)
+			return false
+		}
+		if bytes.Equal(data, last) {
+			return true
+		}
+		last = data
+		return send(fmt.Sprintf("id: %d\nevent: update\ndata: %s\n\n", seen, data)) == nil
+	}
 	for {
 		p, err := progress.Read(ctx, h.pool, h.store, orderID)
+		var missed []statusEvent
+		if err == nil && p.Status != status {
+			missed, err = h.statusesSince(ctx, orderID, seen, p.Status)
+			if len(missed) > 0 && isNew {
+				missed = missed[len(missed)-1:]
+			}
+			isNew = isNew && err != nil
+		}
 		if ctx.Err() != nil {
 			return
 		}
@@ -151,16 +189,16 @@ func (h *Hub) stream(ctx context.Context, w http.ResponseWriter, orderID string)
 					wake.send() // the rider may have moved since the read above
 				}
 			}
-			data, err := json.Marshal(newUpdate(p))
-			if err != nil {
-				slog.Error("tracking could not encode the order", "order", orderID, "error", err)
-				return
-			}
-			if !bytes.Equal(data, last) {
-				if send("event: update\ndata: "+string(data)+"\n\n") != nil {
+			for _, m := range missed {
+				u := newUpdate(p)
+				u.Status, seen = m.Status, m.ID
+				if !show(u) {
 					return
 				}
-				last = data
+			}
+			status = p.Status
+			if !show(newUpdate(p)) { // sends nothing if the loop just sent the same
+				return
 			}
 			if p.Status == "DELIVERED" || p.Status == "CANCELLED" {
 				return
@@ -184,4 +222,27 @@ func (h *Hub) stream(ctx context.Context, w http.ResponseWriter, orderID string)
 			return
 		}
 	}
+}
+
+type statusEvent struct {
+	ID     int64
+	Status string
+}
+
+// statusesSince returns the status changes after an event, oldest first, up to
+// the current status. Anything newer waits for the next read, or the client
+// would see the order go backwards. Event IDs of one order are always in the
+// right sequence, because every change is made under the order's lock.
+func (h *Hub) statusesSince(ctx context.Context, orderID string, after int64, current string) ([]statusEvent, error) {
+	rows, err := h.pool.Query(ctx, `
+		SELECT id, type FROM order_events
+		WHERE order_id = $1 AND id > $2
+		  AND type IN ('PLACED', 'ACCEPTED', 'READY', 'PICKED_UP', 'DELIVERED', 'CANCELLED')
+		ORDER BY id`, orderID, after)
+	if err != nil {
+		return nil, err
+	}
+	list, err := pgx.CollectRows(rows, pgx.RowToStructByPos[statusEvent])
+	i := slices.IndexFunc(list, func(e statusEvent) bool { return e.Status == current })
+	return list[:i+1], err
 }

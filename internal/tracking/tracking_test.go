@@ -74,14 +74,19 @@ type watching struct {
 	header http.Header
 	lines  chan string // closed when the server ends the stream
 	leave  func()
+
+	lastID, retry string // as sent by the server, up to the last update read
 }
 
-func (w *world) watch(t *testing.T) *watching {
+func (w *world) watch(t *testing.T, headers ...string) *watching {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	req, _ := http.NewRequestWithContext(ctx, "GET", w.server.URL+"/api/orders/"+w.order+"/track", nil)
 	req.Header.Set("Authorization", "Bearer "+w.Token(w.customer, auth.Customer))
+	for i := 0; i < len(headers); i += 2 {
+		req.Header.Set(headers[i], headers[i+1])
+	}
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -109,6 +114,12 @@ func (s *watching) next(within time.Duration) update {
 		case line, open := <-s.lines:
 			if !open {
 				s.t.Fatal("the stream ended early")
+			}
+			if id, ok := strings.CutPrefix(line, "id: "); ok {
+				s.lastID = id
+			}
+			if retry, ok := strings.CutPrefix(line, "retry: "); ok {
+				s.retry = retry
 			}
 			if data, ok := strings.CutPrefix(line, "data: "); ok {
 				var u update
@@ -232,6 +243,61 @@ func TestFollowsAnOrder(t *testing.T) {
 		t.Errorf("finished order: %+v", u)
 	}
 	s.mustEnd()
+}
+
+// step changes the order as the API does: status and timeline together.
+func (w *world) step(status string) {
+	w.T.Helper()
+	w.Exec(`WITH moved AS (UPDATE orders SET status = $2 WHERE id = $1)
+		INSERT INTO order_events (order_id, type) VALUES ($1, $2)`, w.order, status)
+}
+
+func (s *watching) wantStatuses(want ...string) {
+	s.t.Helper()
+	for _, status := range want {
+		if u := s.next(time.Second); u.Status != status {
+			s.t.Fatalf("want %s, got %s", status, u.Status)
+		}
+	}
+}
+
+// Two changes before the stream gets to read: the customer must see both.
+func TestNoStatusIsSkipped(t *testing.T) {
+	w := setup(t, nil, nil)
+	w.assign(w.Rider(1))
+	s := w.watch(t)
+	s.wantStatuses("READY")
+	w.step("PICKED_UP")
+	w.step("DELIVERED")
+	w.changed()
+	s.wantStatuses("PICKED_UP", "DELIVERED")
+	s.mustEnd()
+}
+
+func TestReconnectingContinues(t *testing.T) {
+	w := setup(t, nil, nil)
+	w.assign(w.Rider(1))
+	w.step("ACCEPTED")
+	w.step("READY")
+	s := w.watch(t) // a new client starts from now
+	s.wantStatuses("READY")
+	id := s.lastID
+	if id == "" || s.retry == "" {
+		t.Fatalf("id %q, retry %q", id, s.retry)
+	}
+	s.leave()
+
+	w.step("PICKED_UP")
+	w.step("DELIVERED")
+	s = w.watch(t, "Last-Event-ID", id)
+	s.wantStatuses("PICKED_UP", "DELIVERED")
+	s.mustEnd()
+
+	for _, bad := range []string{"", "abc", "-1", "999999999999"} {
+		s = w.watch(t, "Last-Event-ID", bad)
+		s.wantStatuses("DELIVERED")
+		s.mustEnd()
+	}
 }
 
 func TestCancelledOrderEndsTheStream(t *testing.T) {
