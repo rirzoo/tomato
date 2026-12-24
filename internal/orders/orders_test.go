@@ -84,6 +84,9 @@ func TestServerSetsThePrice(t *testing.T) {
 	if status != 201 || reply["status"] != "PLACED" || reply["total"] != 349.7 || reply["rider_id"] != nil {
 		t.Fatalf("want a PLACED order for 349.7: %d %v", status, reply)
 	}
+	if at := reply["pickup"].(map[string]any); at["lat"] != testkit.Center.Lat || at["lng"] != testkit.Center.Lng {
+		t.Errorf("pickup isn't the restaurant's position: %v", at)
+	}
 	if items := reply["items"].([]any); len(items) != 2 {
 		t.Errorf("the repeated item should be merged: %v", items)
 	}

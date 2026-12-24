@@ -37,6 +37,7 @@ type Order struct {
 	CustomerID   string     `json:"customer_id"`
 	RiderID      *string    `json:"rider_id" doc:"Empty until a rider accepts"`
 	Items        []Item     `json:"items"`
+	Pickup       eta.Point  `json:"pickup" doc:"Where the restaurant is"`
 	Dropoff      eta.Point  `json:"dropoff"`
 	CreatedAt    time.Time  `json:"created_at"`
 	PaidAt       *time.Time `json:"paid_at" doc:"Empty until the payment succeeds"`
@@ -156,10 +157,11 @@ func load(ctx context.Context, q db.Querier, orderID, lock string) (Order, error
 	var o Order
 	err := q.QueryRow(ctx, `
 		SELECT id::text, status, total::float8, restaurant_id::text, customer_id::text, rider_id::text, items,
+		       (SELECT lat FROM restaurants WHERE id = restaurant_id), (SELECT lng FROM restaurants WHERE id = restaurant_id),
 		       dropoff_lat, dropoff_lng, created_at, paid_at, promised_at
 		FROM orders WHERE id = $1 `+lock, orderID).Scan(
 		&o.ID, &o.Status, &o.Total, &o.RestaurantID, &o.CustomerID, &o.RiderID, &o.Items,
-		&o.Dropoff.Lat, &o.Dropoff.Lng, &o.CreatedAt, &o.PaidAt, &o.PromisedAt)
+		&o.Pickup.Lat, &o.Pickup.Lng, &o.Dropoff.Lat, &o.Dropoff.Lng, &o.CreatedAt, &o.PaidAt, &o.PromisedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return o, errNotFound
 	}
