@@ -29,8 +29,6 @@ func New() (*http.ServeMux, huma.API) {
 		"token": {Type: "http", Scheme: "bearer", BearerFormat: "JWT"},
 	}
 	api := humago.New(mux, cfg)
-	// Someone who opens the bare link sees the docs.
-	mux.Handle("GET /{$}", http.RedirectHandler("/docs", http.StatusFound))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, http.StatusNotFound, "not_found", "There is no such endpoint. See /docs.")
 	})

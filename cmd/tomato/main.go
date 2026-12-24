@@ -23,6 +23,7 @@ import (
 	"github.com/rirzoo/tomato/internal/auth"
 	"github.com/rirzoo/tomato/internal/config"
 	"github.com/rirzoo/tomato/internal/db"
+	"github.com/rirzoo/tomato/internal/demo"
 	"github.com/rirzoo/tomato/internal/dispatch"
 	"github.com/rirzoo/tomato/internal/locations"
 	"github.com/rirzoo/tomato/internal/metrics"
@@ -96,6 +97,7 @@ func runAPI(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, rdb *red
 		auth.Middleware(api, cfg.JWTSecret),
 		ratelimit.Middleware(api, rdb, cfg.RateLimit, cfg.LoginRateLimit, cfg.RateWindow),
 	)
+	demo.Register(mux)
 	web.RegisterHealth(api, pool, rdb)
 	auth.Register(api, pool, cfg.JWTSecret)
 	actors.Register(api, pool, cfg.JWTSecret, cfg.EvalActors)
