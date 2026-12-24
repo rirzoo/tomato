@@ -67,19 +67,36 @@ func checkDatabase(ctx context.Context, url string, c *city) error {
 	}
 
 	var n int
-	var p50, p95, longest *float64
+	var mean, p50, p95, longest *float64
 	err = conn.QueryRow(ctx, `
-		SELECT count(*), percentile_cont(0.5) WITHIN GROUP (ORDER BY waited),
+		SELECT count(*), avg(waited), percentile_cont(0.5) WITHIN GROUP (ORDER BY waited),
 		       percentile_cont(0.95) WITHIN GROUP (ORDER BY waited), max(waited)
 		FROM (SELECT extract(epoch FROM min(f.offered_at) - o.ready_at)::float8 AS waited
 		      FROM orders o JOIN offers f ON f.order_id = o.id
-		      WHERE o.id = ANY($1::uuid[]) GROUP BY o.id) AS waits`, orderIDs).Scan(&n, &p50, &p95, &longest)
+		      WHERE o.id = ANY($1::uuid[]) GROUP BY o.id) AS waits`, orderIDs).Scan(&n, &mean, &p50, &p95, &longest)
 	if err != nil {
 		return err
 	}
 	if n > 0 {
-		c.ledger.dbTimes = fmt.Sprintf("%d orders, p50 %.3fs, p95 %.3fs, max %.3fs", n, *p50, *p95, *longest)
+		c.ledger.dbTimes = fmt.Sprintf("%d orders, average %.3fs, p50 %.3fs, p95 %.3fs, max %.3fs", n, *mean, *p50, *p95, *longest)
 	}
 	c.ledger.dbChecked = true
 	return nil
+}
+
+func findRestaurants(ctx context.Context, url string, restaurants []actor) (map[string]point, error) {
+	conn, err := pgx.Connect(ctx, url)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close(ctx)
+	at := map[string]point{}
+	for _, r := range restaurants {
+		var p point
+		if err := conn.QueryRow(ctx, `SELECT lat, lng FROM restaurants WHERE id = $1`, r.ID).Scan(&p.Lat, &p.Lng); err != nil {
+			return nil, err
+		}
+		at[r.ID] = p
+	}
+	return at, nil
 }

@@ -27,12 +27,12 @@ type config struct {
 	capacity, track                        int
 	over, cook, trip, drain, offerTTL      time.Duration
 	pingEvery, pollEvery                   time.Duration // changed only by tests
-	ignore                                 float64
+	ignore, kmh                            float64
 	seed                                   uint64
 }
 
 func main() {
-	cfg := config{pingEvery: 5 * time.Second, pollEvery: time.Second}
+	cfg := config{pollEvery: time.Second}
 	flag.StringVar(&cfg.url, "url", "http://127.0.0.1:8080", "server address")
 	flag.StringVar(&cfg.secret, "secret", os.Getenv("WEBHOOK_SECRET"), "webhook secret (default: WEBHOOK_SECRET)")
 	flag.StringVar(&cfg.near, "near", "", "city centre as lat,lng (default: a random spot, so that runs don't share riders)")
@@ -46,6 +46,8 @@ func main() {
 	flag.DurationVar(&cfg.over, "over", 2*time.Minute, "place the orders evenly over this time")
 	flag.DurationVar(&cfg.cook, "cook", 3*time.Second, "pretend cooking time")
 	flag.DurationVar(&cfg.trip, "trip", 10*time.Second, "pretend time for one delivery: half to the restaurant, half to the customer")
+	flag.Float64Var(&cfg.kmh, "kmh", 0, "ride at this speed to the real restaurants, instead of -trip, so distance matters (needs -db)")
+	flag.DurationVar(&cfg.pingEvery, "ping", 5*time.Second, "how often riders send their position")
 	flag.DurationVar(&cfg.drain, "drain", 5*time.Minute, "most extra time to finish deliveries")
 	flag.DurationVar(&cfg.offerTTL, "offer-ttl", 30*time.Second, "how long the server keeps an offer open")
 	flag.Float64Var(&cfg.ignore, "ignore", 0.1, "chance that a rider ignores an offer")
@@ -89,7 +91,8 @@ type city struct {
 		Restaurants []actor `json:"restaurants"`
 		Customers   []actor `json:"customers"`
 	}
-	menus [][]menuItem // one per restaurant
+	menus [][]menuItem     // one per restaurant
+	shops map[string]point // where each restaurant is; known only with -kmh
 }
 
 func run(ctx context.Context, cfg config) (*ledger, error) {
@@ -119,6 +122,12 @@ func run(ctx context.Context, cfg config) (*ledger, error) {
 	}
 	if err := c.createActors(ctx); err != nil {
 		return nil, err
+	}
+	if cfg.kmh > 0 {
+		var err error
+		if c.shops, err = findRestaurants(ctx, cfg.dbURL, c.actors.Restaurants); err != nil {
+			return nil, fmt.Errorf("-kmh needs the restaurants' positions from -db: %w", err)
+		}
 	}
 	fmt.Printf("%d orders over %s, %d riders (capacity %d), near %.4f,%.4f, seed %d\n",
 		cfg.orders, cfg.over, cfg.riders, cfg.capacity, c.centre.Lat, c.centre.Lng, cfg.seed)

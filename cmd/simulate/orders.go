@@ -116,7 +116,12 @@ func (c *city) place(ctx context.Context, p plan) (*order, json.Number) {
 	if first.ID == "" {
 		return nil, ""
 	}
-	return c.ledger.placed(first.ID, p.customer, p.dropoff), first.Total
+	o := c.ledger.placed(first.ID, p.customer, p.dropoff)
+	o.pickup = c.centre
+	if at, known := c.shops[p.restaurant.ID]; known {
+		o.pickup = at
+	}
+	return o, first.Total
 }
 
 // pay plays the payment provider, and sometimes a thief who tries first.

@@ -28,6 +28,7 @@ var rules = []string{ruleDouble, ruleTaken, ruleCapacity, ruleLost, ruleDuplicat
 type order struct {
 	id       string
 	customer actor
+	pickup   point
 	dropoff  point
 
 	// Below: protected by the ledger's lock.

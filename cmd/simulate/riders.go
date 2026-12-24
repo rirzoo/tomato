@@ -23,6 +23,11 @@ func (p point) near(rng *rand.Rand, km float64) point {
 	return point{p.Lat + distance*math.Cos(angle), p.Lng + distance*math.Sin(angle)/math.Cos(p.Lat*math.Pi/180)}
 }
 
+// km is the straight-line distance; the city is small enough to treat as flat.
+func (p point) km(q point) float64 {
+	return math.Hypot(q.Lat-p.Lat, (q.Lng-p.Lng)*math.Cos(p.Lat*math.Pi/180)) / degreesPerKm
+}
+
 // towards returns the point a share of the way (0 to 1) from p to q.
 func (p point) towards(q point, share float64) point {
 	return point{p.Lat + (q.Lat-p.Lat)*share, p.Lng + (q.Lng-p.Lng)*share}
@@ -207,20 +212,25 @@ func (r *rider) accept(ctx context.Context, offerID string, o *order) {
 
 // drive moves the rider along: to the restaurant, then to the customer.
 //
-// The API doesn't tell riders where a restaurant is, but the test restaurants
-// are created around the centre, so that is where riders pick up.
+// The API doesn't tell riders where a restaurant is. The test restaurants are
+// created around the centre, so that is where riders pick up, unless -kmh is
+// set: then the positions come from the database.
 func (r *rider) drive(ctx context.Context) {
 	if len(r.jobs) == 0 {
 		return
 	}
-	job, target := r.jobs[0], r.city.centre
+	job, target := r.jobs[0], r.jobs[0].pickup
 	if r.pickedUp {
 		target = job.dropoff
 	}
 	if r.legStart.IsZero() {
 		r.legStart, r.legFrom = time.Now(), r.position()
 	}
-	share := min(1, float64(time.Since(r.legStart))/float64(r.city.cfg.trip/2))
+	leg := r.city.cfg.trip / 2
+	if kmh := r.city.cfg.kmh; kmh > 0 {
+		leg = max(time.Millisecond, time.Duration(r.legFrom.km(target)/kmh*float64(time.Hour)))
+	}
+	share := min(1, float64(time.Since(r.legStart))/float64(leg))
 	r.mu.Lock()
 	r.at = r.legFrom.towards(target, share)
 	r.mu.Unlock()
