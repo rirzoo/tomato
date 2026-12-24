@@ -4,9 +4,13 @@ A backend for food-order dispatch and live rider tracking, built for Round 2 of 
 
 When food is ready, Tomato Live offers the order to the nearest available rider. If the rider doesn't accept within 30 seconds, it moves to the next one. An order never goes to two riders, a rider never goes over capacity, and the customer follows the rider live with an ETA.
 
-> Status, 23 Dec 2026: live at https://34.93.207.63.sslip.io, running on Google Cloud.
+> Status, 25 Dec 2026: live at https://34.93.207.63.sslip.io, running on Google Cloud.
 
 [ARCHITECTURE.md](ARCHITECTURE.md) has the diagrams, data model and trade-offs.
+
+## Try it in the browser
+
+Open https://34.93.207.63.sslip.io and press **Start an order**. No login is needed. You play the customer, the restaurant and three riders, and watch the order move on a map. Press **Ignore** on an offer to see it go to another rider after 30 seconds. The payment is pretend. The page signs it with the contest's published test secret.
 
 ## Stack
 
@@ -25,6 +29,7 @@ Go, Postgres, Redis, Caddy, Gemini (with DeepSeek on Hive as the backup), Promet
 | AI support answers from real order data | Working |
 | Dispatch race tests | Working |
 | Simulator with 200 orders and 100 riders | Working |
+| Demo page: play a whole order on a live map | Working |
 | Bonus: rate limiting | Working |
 | Bonus: two-order batching, surge-aware dispatch | Planned |
 
@@ -78,6 +83,7 @@ docker compose up --build
 
 | Address | What is there |
 |---|---|
+| http://127.0.0.1:8080 | Demo page |
 | http://127.0.0.1:8080/docs | Interactive API docs |
 | http://127.0.0.1:8080/health | Whether Postgres and Redis are up |
 | http://127.0.0.1:3000 | Grafana charts. User `admin`, password `GRAFANA_PASSWORD` from `.env` |

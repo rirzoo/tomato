@@ -100,6 +100,7 @@ We run enough copies to handle the busiest time, plus one spare, within the avai
 | `internal/locations`, `internal/tracking` | Rider positions and live updates |
 | `internal/progress`, `internal/eta` | Where an order is now and when it should arrive. Tracking, payments and support all use these, so they can't disagree |
 | `internal/support` | AI answers, delay reasons and the operations endpoints |
+| `internal/demo` | The demo page at `/` |
 | `internal/auth`, `internal/ratelimit` | Login, roles and request limits |
 | `internal/web`, `internal/db`, `internal/config`, `internal/events`, `internal/live`, `internal/metrics` | Shared plumbing |
 | `internal/actors`, `internal/testkit` | Test users and test helpers |
@@ -329,6 +330,12 @@ Status changes are never skipped. If an order is picked up and delivered before 
 
 The ETA is the cooking time left, plus the expected wait for a rider, plus the ride. The ride is the straight-line distance times 1.3, at 20 km/h. If more orders are waiting than online riders have room for, the expected wait grows with the queue. An order counts as late once its ETA is more than a minute past the promised time.
 
+## Demo page
+
+The page at `/` is plain HTML, CSS and JavaScript, in `internal/demo`. The Go program contains the files and serves them, so there is no build step and no second server. The page uses the same public API as any other client. Each visit creates its own customer, restaurant and riders with `POST /api/eval/actors`, in a random city, so visitors rarely get each other's riders. If that endpoint is turned off, the page can't start an order.
+
+The browser's built-in client for live streams can't send a login token, so the page reads the tracking stream itself. After a disconnect, it sends `Last-Event-ID`, as any other client does. The street images come from OpenStreetMap. If they don't load, the pins still show on a plain background.
+
 ## AI support
 
 `POST /api/support/ask` lets Gemini look up one order through two functions in our code: its status and its delay reason. Neither accepts an order ID, so a question can't reach someone else's order. The status, ETA and delay reason in the reply always come from the database, and Gemini writes only the `answer` text.
@@ -364,7 +371,7 @@ Docker starts with the VM and brings the containers back, so after a reboot nobo
 
 ## Load tests
 
-We measured on 23 Dec 2026 against the live server, using `cmd/simulate` on a laptop. The server has 2 CPUs and 8 GB of memory. The database has 1 CPU and 3.75 GB. Times include the internet trip, about 30 ms. The server alone answers 95% of pings within 5 ms, and 95% of new orders and accepts within 10 ms.
+We measured on 24 Dec 2026 against the live server, using `cmd/simulate` on a laptop. The server has 2 CPUs and 8 GB of memory. The database has 1 CPU and 3.75 GB. Times include the internet trip, about 30 ms. Under normal load, the server alone answers 95% of pings within 5 ms, and 95% of new orders and accepts within 10 ms.
 
 In the shortage test, deliveries take 50 seconds. Orders arrive faster than riders can take them, so a long queue builds up. During that test we killed one worker, then one API copy, then Redis, and started each again 20 to 30 seconds later.
 
@@ -376,13 +383,15 @@ In the shortage test, deliveries take 50 seconds. Orders arrive faster than ride
 | Orders given to two riders | 0 | 0 |
 | Riders over capacity | 0 | 0 |
 | Late accepts that worked | 0 | 0 |
-| Server errors (5xx) | 0 | 0 |
-| Most orders waiting at once | 0 | 233 |
-| `READY` to first offer, p95 | 0.02 s | 135 s, waiting for a free rider |
-| Place an order, p95 | 38 ms | 42 ms |
-| Accept an offer, p95 | 39 ms | 43 ms |
-| Rider ping to customer update, p95 | 35 ms | 1.2 s |
-| Average server CPU | 21% | 19% |
+| Server errors (5xx) | 0 | 1 |
+| Most orders waiting at once | 1 | 234 |
+| `READY` to first offer, p95 | 0.02 s | 137 s, waiting for a free rider |
+| Place an order, p95 | 43 ms | 53 ms |
+| Accept an offer, p95 | 43 ms | 44 ms |
+| Rider ping to customer update, p95 | 37 ms | 1.2 s |
+| Average server CPU | 18% | 18% |
+
+The one server error was a single rider ping, most likely at the moment we killed the API copy.
 
 We also rebooted the server. It came back on its own 33 seconds after it went down. Going back to an earlier release took 11 seconds.
 
@@ -398,6 +407,7 @@ We also rebooted the server. It came back on its own 33 seconds after it went do
 | Stored `slots_in_use` | Counting offers each time | The database can enforce capacity | Every path that frees a slot must update it exactly once |
 | Longest wait first | Closest of the 10 longest-waiting orders | Easy to explain and fair. In 6 paired load tests, the other rule cut the average wait by less than 4%, because a rider with two orders must finish the first one anyway | With riders who carry one order, the other rule would cut the wait by 11 to 22% |
 | Prices from our menu | Prices in the request | A customer can't choose their own price | Clients must look up item IDs first |
+| Plain HTML, CSS and JavaScript for the demo page | Next.js or React | One screen, no build step, nothing extra to run | A bigger site would be harder to manage this way |
 | One VM | Several machines | Simple, and long connections suit it | One point of failure |
 | Fixed number of copies | Autoscaling | On one VM the bill is the same either way | Spare capacity sits idle at quiet times |
 | sslip.io name | Buying a domain | Free, and a normal certificate works | Depends on someone else's DNS service |
