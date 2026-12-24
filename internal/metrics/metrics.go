@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -41,6 +42,12 @@ var (
 	WaitingOrders = promauto.NewGauge(prometheus.GaugeOpts{
 		Name: "dispatch_waiting_orders", Help: "Ready orders waiting for a rider.",
 	})
+
+	// BrokenRules must always be 0. Every worker checks the same tables, so
+	// charts must use max here too.
+	BrokenRules = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "dispatch_broken_rules", Help: "Rows that break a rule that must always hold.",
+	}, []string{"rule"})
 )
 
 func init() {
@@ -50,7 +57,7 @@ func init() {
 	}
 }
 
-// Middleware counts and times requests. It must wrap the router directly: the
+// Middleware counts, times and logs requests. It must wrap the router directly: the
 // router writes the matched pattern into the same request that we read here.
 func Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -64,6 +71,11 @@ func Middleware(next http.Handler) http.Handler {
 			method, route := methodLabel(r.Method), routeLabel(r.Pattern)
 			status := fmt.Sprintf("%dxx", rec.status/100)
 			requests.WithLabelValues(method, route, status).Inc()
+			// One line per request, also if the client left early or we crashed.
+			if rec.status >= 400 || !routine[r.Pattern] {
+				slog.Info("request", "method", method, "path", r.URL.Path, "status", rec.status,
+					"ms", time.Since(start).Milliseconds())
+			}
 			// A tracking stream stays open for as long as the customer watches.
 			// That isn't slowness, so it would only spoil the timings.
 			if !strings.HasSuffix(route, "/track") {
@@ -73,6 +85,14 @@ func Middleware(next http.Handler) http.Handler {
 		next.ServeHTTP(rec, r)
 		finished = true
 	})
+}
+
+// routine requests repeat every few seconds and would bury the rest of the log,
+// so only their failures are logged.
+var routine = map[string]bool{
+	"GET /health":                    true,
+	"GET /api/riders/{id}/offers":    true,
+	"POST /api/riders/{id}/location": true,
 }
 
 // routeLabel turns the pattern "GET /api/orders/{id}" into "/api/orders/{id}".

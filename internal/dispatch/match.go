@@ -36,41 +36,76 @@ func New(pool *pgxpool.Pool, rdb *redis.Client, store *locations.Store, cfg conf
 
 // matchNext takes the order that has waited longest and offers it to a rider.
 // It returns false when no order is left that was due when this pass started.
+//
+// It searches first, without locks, because that part asks Redis. The decision
+// is a separate short transaction that checks everything again. If the search
+// was out of date, the worst result is one wasted try.
 func (d *Dispatcher) matchNext(ctx context.Context, passStart time.Time) (bool, error) {
-	// With every rider full, searching for each waiting order would be wasted
-	// work: hundreds can be waiting at peak. Put them all off in one step.
-	free, err := d.someoneHasRoom(ctx)
-	if err != nil {
-		return false, err
-	}
-	if !free {
-		return false, d.putOffAll(ctx)
-	}
-
-	var orderID string
-	found, offered, firstTry := false, false, false
-	var waited float64
-	err = db.InTx(ctx, d.pool, func(tx pgx.Tx) error {
-		var from eta.Point
-		// Lock the order. SKIP LOCKED passes over orders that another worker has.
-		err := tx.QueryRow(ctx, `
-			SELECT o.id::text, r.lat, r.lng
+	var taken []string // orders that another worker is busy with
+	for {
+		// With every rider full, searching for each waiting order would be
+		// wasted work: hundreds can be waiting at peak. Put them all off at once.
+		free, err := d.someoneHasRoom(ctx)
+		if err != nil {
+			return false, err
+		}
+		if !free {
+			return false, d.putOffAll(ctx)
+		}
+		var orderID string
+		var restaurant eta.Point
+		var waited float64
+		err = d.pool.QueryRow(ctx, `
+			SELECT o.id::text, r.lat, r.lng, extract(epoch FROM clock_timestamp() - j.waiting_since)::float8
 			FROM dispatch_jobs j
 			JOIN orders o ON o.id = j.order_id
 			JOIN restaurants r ON r.id = o.restaurant_id
-			WHERE j.next_try_at <= $1
+			WHERE j.next_try_at <= $1 AND j.order_id <> ALL(COALESCE($2::uuid[], '{}'))
 			ORDER BY j.waiting_since, j.order_id
-			LIMIT 1
-			FOR UPDATE OF o SKIP LOCKED`, passStart).Scan(&orderID, &from.Lat, &from.Lng)
+			LIMIT 1`, passStart, taken).Scan(&orderID, &restaurant.Lat, &restaurant.Lng, &waited)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil
+			return false, nil
 		}
 		if err != nil {
+			return false, err
+		}
+		near, err := d.store.Nearest(ctx, d.pool, restaurant, d.radius(waited))
+		if err != nil {
+			return false, err
+		}
+		riders := make([]string, len(near)) // closest first
+		for i, n := range near {
+			riders[i] = n.RiderID
+		}
+		mine, err := d.decide(ctx, orderID, riders, passStart)
+		if err != nil {
+			// One broken order must not block everyone behind it.
+			slog.Error("could not match order", "order", orderID, "error", err)
+			_, err = d.pool.Exec(ctx, `UPDATE dispatch_jobs SET next_try_at = clock_timestamp() + $2 WHERE order_id = $1`,
+				orderID, retryAfter)
+			return true, err
+		}
+		if mine {
+			return true, nil
+		}
+		taken = append(taken, orderID)
+	}
+}
+
+// decide locks the order, checks that it still needs a rider, and offers it to
+// the best of these riders. It returns false if another worker has the order.
+func (d *Dispatcher) decide(ctx context.Context, orderID string, riders []string, passStart time.Time) (mine bool, err error) {
+	var waited float64
+	offered, firstTry := false, false
+	err = db.InTx(ctx, d.pool, func(tx pgx.Tx) error {
+		// SKIP LOCKED: don't wait for a worker that already has this order.
+		tag, err := tx.Exec(ctx, `SELECT FROM orders WHERE id = $1 FOR UPDATE SKIP LOCKED`, orderID)
+		if err != nil || tag.RowsAffected() == 0 {
 			return err
 		}
-		found = true
+		mine = true
 
-		// Read the job again now that we hold the lock: another worker may have
+		// Read the job now that we hold the lock: another worker may have
 		// finished it just before we got here.
 		err = tx.QueryRow(ctx, `
 			SELECT extract(epoch FROM clock_timestamp() - waiting_since)::float8,
@@ -83,8 +118,7 @@ func (d *Dispatcher) matchNext(ctx context.Context, passStart time.Time) (bool, 
 		if err != nil {
 			return err
 		}
-
-		riderID, err := d.takeRider(ctx, tx, orderID, from, d.radius(waited))
+		riderID, err := takeRider(ctx, tx, orderID, riders)
 		if err != nil {
 			return err
 		}
@@ -100,13 +134,7 @@ func (d *Dispatcher) matchNext(ctx context.Context, passStart time.Time) (bool, 
 			metrics.ReadyToOffer.Observe(waited)
 		}
 	}
-	if err != nil && orderID != "" {
-		// One broken order must not block everyone behind it.
-		slog.Error("could not match order", "order", orderID, "error", err)
-		_, err = d.pool.Exec(ctx, `UPDATE dispatch_jobs SET next_try_at = clock_timestamp() + $2 WHERE order_id = $1`,
-			orderID, retryAfter)
-	}
-	return found, err
+	return mine, err
 }
 
 // radius grows while an order waits, up to a limit.
@@ -115,18 +143,10 @@ func (d *Dispatcher) radius(waitedSeconds float64) float64 {
 	return min(d.cfg.RadiusStartKm+float64(steps)*d.cfg.RadiusStepKm, d.cfg.RadiusMaxKm)
 }
 
-// takeRider picks the best rider and reserves one of their slots. Riders who
-// already let this order expire come last; within that, the nearest comes
-// first. Riders an admin released from this order are never picked again.
-func (d *Dispatcher) takeRider(ctx context.Context, tx pgx.Tx, orderID string, from eta.Point, radiusKm float64) (string, error) {
-	near, err := d.store.Nearest(ctx, tx, from, radiusKm)
-	if err != nil {
-		return "", err
-	}
-	ids := make([]string, len(near)) // closest first
-	for i, n := range near {
-		ids[i] = n.RiderID
-	}
+// takeRider picks the best of these riders, given closest first, and reserves
+// one of their slots. Riders who already let this order expire come last.
+// Riders an admin released from this order are never picked again.
+func takeRider(ctx context.Context, tx pgx.Tx, orderID string, riders []string) (string, error) {
 	for {
 		var riderID string
 		err := tx.QueryRow(ctx, `
@@ -138,7 +158,7 @@ func (d *Dispatcher) takeRider(ctx context.Context, tx pgx.Tx, orderID string, f
 			GROUP BY r.id, near.place
 			HAVING count(*) FILTER (WHERE past.status = 'RELEASED') = 0
 			ORDER BY count(*) FILTER (WHERE past.status = 'EXPIRED'), near.place
-			LIMIT 1`, orderID, ids).Scan(&riderID)
+			LIMIT 1`, orderID, riders).Scan(&riderID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return "", nil
 		}

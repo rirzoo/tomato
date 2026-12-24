@@ -3,6 +3,7 @@ package dispatch
 import (
 	"context"
 	"errors"
+	"maps"
 	"math/rand/v2"
 	"sync"
 	"testing"
@@ -277,6 +278,53 @@ func TestLongestWaitGoesFirstWhenASlotFrees(t *testing.T) {
 	f.checkRules()
 }
 
+func TestBrokenRulesAreNoticed(t *testing.T) {
+	f := setup(t)
+	broken := func() map[string]int {
+		rows, err := f.Pool.Query(bg, brokenRules)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := map[string]int{}
+		var rule string
+		var n int
+		if _, err := pgx.ForEachRow(rows, []any{&rule, &n}, func() error {
+			if n > 0 {
+				found[rule] = n
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return found
+	}
+	// Healthy: one offer accepted, one pending, one order still waiting.
+	rider := f.riderAt(1, 2)
+	first := f.readyOrder()
+	f.work()
+	_, offer := f.offerFor(first)
+	f.d.Accept(bg, rider, offer)
+	second := f.readyOrder()
+	f.work()
+	third := f.readyOrder()
+	f.work()
+	if got := broken(); len(got) > 0 {
+		t.Fatalf("nothing is wrong yet: %v", got)
+	}
+
+	// The table constraints refuse the other three kinds, so these can be planted.
+	f.Exec(`UPDATE riders SET slots_in_use = 1 WHERE id = $1`, rider)
+	f.Exec(`UPDATE offers SET expires_at = now() - interval '11 seconds' WHERE order_id = $1 AND status = 'PENDING'`, second)
+	f.Exec(`DELETE FROM dispatch_jobs WHERE order_id = $1`, third)
+	want := map[string]int{"wrong_slot_count": 1, "overdue_offer": 1, "ready_but_forgotten": 1}
+	if got := broken(); !maps.Equal(got, want) {
+		t.Errorf("want %v, got %v", want, got)
+	}
+	if err := f.d.checkRules(bg); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestUnpaidOrdersAreCancelled(t *testing.T) {
 	f := setup(t)
 	c, r := f.Customer(), f.Restaurant(f.at)
@@ -503,7 +551,7 @@ func TestKilledWorkerLosesNothing(t *testing.T) {
 	}
 	tx, _ := conn.Begin(bg)
 	tx.Exec(bg, `SELECT FROM orders WHERE id = $1 FOR UPDATE`, order)
-	if got, err := f.d.takeRider(bg, tx, order, f.at, 3); err != nil || got != rider {
+	if got, err := takeRider(bg, tx, order, []string{rider}); err != nil || got != rider {
 		t.Fatal(got, err)
 	}
 	f.work()
@@ -585,7 +633,7 @@ func TestFrozenWorkerDoesNotStopTheOthers(t *testing.T) {
 	conn.Exec(bg, `SET idle_in_transaction_session_timeout = '1s'`) // so the test needn't take 10
 	tx, _ := conn.Begin(bg)
 	tx.Exec(bg, `SELECT FROM orders WHERE id = $1 FOR UPDATE`, frozenOrder)
-	if _, err := f.d.takeRider(bg, tx, frozenOrder, f.at, 3); err != nil {
+	if _, err := takeRider(bg, tx, frozenOrder, []string{rider}); err != nil {
 		t.Fatal(err)
 	}
 	start := time.Now()

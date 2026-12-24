@@ -17,12 +17,17 @@ import (
 // wake-up, and how often the slower checks run.
 const checkEvery = 5 * time.Second
 
+// rulesEvery is how often a worker looks for broken rules.
+const rulesEvery = 30 * time.Second
+
 // Run is the worker: do all the work that is due, then sleep until something
 // is due, Postgres wakes us, or 5 seconds pass. Several workers can run at once.
 func (d *Dispatcher) Run(ctx context.Context) {
 	wake := make(chan struct{}, 1)
 	go d.listen(ctx, wake)
-	go d.sweepRegularly(ctx)
+	// These run beside the matching, so a long line can't hold them up.
+	go regularly(ctx, checkEvery, d.sweep)
+	go regularly(ctx, rulesEvery, d.checkRules)
 
 	for ctx.Err() == nil {
 		err := d.doDueWork(ctx)
@@ -136,15 +141,14 @@ func (d *Dispatcher) listen(ctx context.Context, wake chan<- struct{}) {
 	}
 }
 
-// sweepRegularly runs beside the matching, so a long line can't hold it up.
-func (d *Dispatcher) sweepRegularly(ctx context.Context) {
+func regularly(ctx context.Context, every time.Duration, check func(context.Context) error) {
 	for ctx.Err() == nil {
-		if err := d.sweep(ctx); err != nil && ctx.Err() == nil {
+		if err := check(ctx); err != nil && ctx.Err() == nil {
 			slog.Error("dispatch checks", "error", err)
 		}
 		select {
 		case <-ctx.Done():
-		case <-time.After(checkEvery):
+		case <-time.After(every):
 		}
 	}
 }
