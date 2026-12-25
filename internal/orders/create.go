@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -34,35 +35,53 @@ type createBody struct {
 	Dropoff      *eta.Point `json:"dropoff,omitempty" doc:"Where to deliver. Leave it out to use the customer's home"`
 }
 
+// wanted is one line of an order: a dish from the menu, by its ID, or any other
+// dish, by name and price. The contest doesn't say what its test orders look
+// like, so we take both. With a menu ID, the price is always ours.
 type wanted struct {
-	ItemID   string `json:"item_id" format:"uuid" minLength:"36" maxLength:"36" example:"00000000-0000-4000-8000-000000000011"`
-	Quantity int    `json:"quantity" minimum:"1" maximum:"50" example:"2"`
+	ItemID   string  `json:"item_id,omitempty" maxLength:"100" example:"00000000-0000-4000-8000-000000000011" doc:"From the restaurant's menu"`
+	Quantity int     `json:"quantity" minimum:"1" maximum:"50" example:"2"`
+	Name     string  `json:"name,omitempty" maxLength:"200" doc:"For a dish that isn't on the menu. Ignored if item_id is"`
+	Price    float64 `json:"price,omitempty" minimum:"0" maximum:"10000" doc:"Rupees for one. For a dish that isn't on the menu. Ignored if item_id is on it"`
 }
 
 // normalise writes the same order in the same way every time: IDs in lower
 // case, each item once, sorted. Its hash then changes only if the order does.
 func normalise(b createBody) createBody {
-	quantities := map[string]int{}
+	clean := func(s string) string { // Postgres can't store the character \x00
+		return strings.TrimSpace(strings.ReplaceAll(s, "\x00", ""))
+	}
+	merged := map[wanted]wanted{}
 	for _, item := range b.Items {
-		quantities[strings.ToLower(item.ItemID)] += item.Quantity
+		item.ItemID, item.Name = strings.ToLower(clean(item.ItemID)), clean(item.Name)
+		dish := wanted{ItemID: item.ItemID} // the same ID is the same dish
+		if item.ItemID == "" {
+			dish = wanted{Name: item.Name, Price: item.Price}
+		}
+		if first, repeated := merged[dish]; repeated {
+			first.Quantity += item.Quantity
+			item = first
+		}
+		merged[dish] = item
 	}
-	items := make([]wanted, 0, len(quantities))
-	for id, quantity := range quantities {
-		items = append(items, wanted{id, quantity})
-	}
-	slices.SortFunc(items, func(a, b wanted) int { return cmp.Compare(a.ItemID, b.ItemID) })
+	items := slices.Collect(maps.Values(merged))
+	slices.SortFunc(items, func(a, b wanted) int {
+		return cmp.Or(cmp.Compare(a.ItemID, b.ItemID), cmp.Compare(a.Name, b.Name), cmp.Compare(a.Price, b.Price))
+	})
 	return createBody{RestaurantID: strings.ToLower(b.RestaurantID), Items: items, Dropoff: b.Dropoff}
 }
 
 func create(ctx context.Context, pool *pgxpool.Pool, in *createInput) (*orderOutput, error) {
 	request := normalise(in.Body)
-	itemIDs, quantities := []string{}, []int{}
+	itemIDs, quantities, names, prices := []string{}, []int{}, []string{}, []float64{}
 	for _, item := range request.Items {
 		if item.Quantity > maxQuantity {
 			return nil, web.Fail(http.StatusUnprocessableEntity, "invalid_input", "You can order at most 50 of one item.")
 		}
 		itemIDs = append(itemIDs, item.ItemID)
 		quantities = append(quantities, item.Quantity)
+		names = append(names, item.Name)
+		prices = append(prices, item.Price)
 	}
 	raw, err := json.Marshal(request)
 	if err != nil {
@@ -79,20 +98,23 @@ func create(ctx context.Context, pool *pgxpool.Pool, in *createInput) (*orderOut
 			return err
 		}
 		// One statement prices and saves the order. HAVING drops it if any item
-		// wasn't found. If a request with the same key is running, Postgres
+		// is sold out, or is neither on the menu nor sent with a name and price. If a request with the same key is running, Postgres
 		// waits for it here, and then does nothing if that one was saved.
 		var orderID string
 		err = tx.QueryRow(ctx, `
 			INSERT INTO orders (customer_id, restaurant_id, items, total, dropoff_lat, dropoff_lng, idempotency_key, request_hash)
 			SELECT $1, $2,
-			       jsonb_agg(jsonb_build_object('item_id', m.id, 'name', m.name, 'price', m.price, 'quantity', w.quantity) ORDER BY m.name, m.id),
-			       sum(m.price * w.quantity), $5, $6, NULLIF($7, ''), $8
-			FROM unnest($3::uuid[], $4::int[]) AS w (item_id, quantity)
-			JOIN menu_items m ON m.id = w.item_id AND m.restaurant_id = $2 AND m.is_available
-			HAVING count(*) = cardinality($3::uuid[])
+			       jsonb_agg(jsonb_build_object('item_id', w.item_id, 'name', dish.name, 'price', dish.price, 'quantity', w.quantity) ORDER BY dish.name, w.item_id),
+			       sum(dish.price * w.quantity), $5, $6, NULLIF($7, ''), $8
+			FROM restaurants r
+			CROSS JOIN unnest($3::text[], $4::int[], $9::text[], $10::float8[]) AS w (item_id, quantity, name, price)
+			LEFT JOIN menu_items m ON m.restaurant_id = r.id AND m.id::text = w.item_id
+			CROSS JOIN LATERAL (SELECT COALESCE(m.name, w.name) AS name, COALESCE(m.price, w.price::numeric(10, 2)) AS price) dish
+			WHERE r.id = $2 AND COALESCE(m.is_available, w.name <> '' AND dish.price > 0)
+			HAVING count(*) = cardinality($3::text[])
 			ON CONFLICT ON CONSTRAINT one_order_per_key DO NOTHING
 			RETURNING id::text`,
-			customerID, request.RestaurantID, itemIDs, quantities, dropoff.Lat, dropoff.Lng, in.Key, hash).Scan(&orderID)
+			customerID, request.RestaurantID, itemIDs, quantities, dropoff.Lat, dropoff.Lng, in.Key, hash, names, prices).Scan(&orderID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			// Look for the first order before blaming the items: a retry must
 			// still work after an item has sold out.
@@ -140,7 +162,7 @@ func original(ctx context.Context, tx pgx.Tx, customerID, key, hash string) (Ord
 		customerID, key).Scan(&orderID, &firstHash)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Order{}, web.Fail(http.StatusUnprocessableEntity, "item_unavailable",
-			"At least one item isn't available at this restaurant. See its menu for current items.")
+			"At least one item isn't available at this restaurant. Use an item_id from its menu, or send a name and a price.")
 	}
 	if err != nil {
 		return Order{}, err

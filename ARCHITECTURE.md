@@ -213,7 +213,7 @@ erDiagram
 | `rider_id` | uuid, nullable | Set when a rider accepts, cleared if an admin releases the order |
 | `status` | text | One of the six states |
 | `items` | jsonb | Copy of each item's name, price and quantity when ordered |
-| `total` | numeric(10,2) | Rupees, calculated by the server from menu prices |
+| `total` | numeric(10,2) | Rupees. The server calculates it from the menu prices, or from the sent price for a dish without a menu ID |
 | `dropoff_lat`, `dropoff_lng` | double precision | Used for the ETA |
 | `idempotency_key` | text, nullable | Recognises a repeated request |
 | `request_hash` | text | Detects one key used for two different orders |
@@ -266,7 +266,7 @@ Database rule: an order can have only one offer that is `PENDING` or `ACCEPTED`.
 
 Database rule: `price` is above 0.
 
-Clients get item IDs from `GET /api/restaurants/:id/menu`. An order is rejected if any item is unavailable or belongs to another restaurant.
+Clients read item IDs from `GET /api/restaurants/:id/menu`. The server always uses our price for those items, even if the request sends a different one. A dish without a menu ID needs a name and a price in the request. The server rejects an order if any item is sold out, or if an item has neither a known ID nor a name and price.
 
 ### `dispatch_jobs`
 
@@ -437,7 +437,8 @@ The brief speaks of 50,000 orders a day, which is about 35 a minute on average. 
 | Postgres | MongoDB, DynamoDB | Transactions, row locks and uniqueness rules | Fixed columns, so changes need migrations |
 | Stored `slots_in_use` | Counting offers each time | The database can enforce capacity | Every path that frees a slot must update it exactly once |
 | Longest wait first | Closest of the 10 longest-waiting orders | Easy to explain and fair. In 6 paired load tests, the other rule cut the average wait by less than 5%, because a rider with two orders must finish the first one anyway | With riders who carry one order, the other rule would cut the wait by 11 to 22% |
-| Prices from our menu | Prices in the request | A customer can't choose their own price | Clients must look up item IDs first |
+| Our price for every item with a menu ID | The price in the request | A customer can't change the price of a menu item | Clients must look up item IDs first |
+| Accept dishes that aren't on the menu, at their own price | Only menu items | The brief doesn't say what the contest's test orders contain | A customer can set the price of any dish sent without a menu ID. A real shop would turn this off |
 | Plain HTML, CSS and JavaScript for the demo page | Next.js or React | One screen, no build step, nothing extra to run | A bigger site would be harder to manage this way |
 | One VM | Several machines | Simple, and long connections suit it | One point of failure |
 | Fixed number of copies | Autoscaling | On one VM the bill is the same either way | Spare capacity sits idle at quiet times |

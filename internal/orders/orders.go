@@ -46,7 +46,7 @@ type Order struct {
 
 // Item is a copy made when the order was placed, so menu changes can't alter it.
 type Item struct {
-	ItemID   string  `json:"item_id"`
+	ItemID   string  `json:"item_id" doc:"As it was ordered. Empty for a dish sent with only a name and price"`
 	Name     string  `json:"name"`
 	Price    float64 `json:"price" doc:"Rupees for one"`
 	Quantity int     `json:"quantity"`
@@ -91,7 +91,8 @@ func Register(api huma.API, pool *pgxpool.Pool, rdb *redis.Client) {
 	huma.Register(api, auth.Only(huma.Operation{
 		OperationID: "create-order", Method: http.MethodPost, Path: "/api/orders",
 		Summary: "Place an order", Tags: []string{"Orders"}, DefaultStatus: http.StatusCreated,
-		Description: "The server sets the prices from the menu. Item IDs come from `GET /api/restaurants/{id}/menu`.\n\n" +
+		Description: "Item IDs come from `GET /api/restaurants/{id}/menu`, and the server sets their prices. A dish that isn't on " +
+			"the menu can be ordered with its `name` and `price` instead.\n\n" +
 			"Send an `Idempotency-Key` header to make retries safe: repeating the same request with the same key " +
 			"returns the first order with status 200 instead of creating another.",
 	}, auth.Customer), func(ctx context.Context, in *createInput) (*orderOutput, error) {

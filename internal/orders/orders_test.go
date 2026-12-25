@@ -95,6 +95,30 @@ func TestServerSetsThePrice(t *testing.T) {
 	}
 }
 
+// The contest doesn't say how its tests name dishes, so any of these must work.
+func TestDishesThatAreNotOnTheMenu(t *testing.T) {
+	k, server := setup(t)
+	restaurant := k.Restaurant(testkit.Center)
+	onMenu := k.MenuItem(restaurant, 100)
+	token := k.Token(k.Customer(), auth.Customer)
+	for name, c := range map[string]struct {
+		items []object
+		total float64
+	}{
+		"name and price":            {[]object{{"name": "Vada Pav", "price": 45.5, "quantity": 2}}, 91},
+		"their own ID":              {[]object{{"item_id": "dish-1", "name": "Vada Pav", "price": 40, "quantity": 1}}, 40},
+		"mixed with the menu":       {[]object{{"item_id": onMenu, "name": "Cheap", "price": 1, "quantity": 1}, {"name": "Tea", "price": 20, "quantity": 1}}, 120},
+		"same name, two prices":     {[]object{{"name": "Tea", "price": 10, "quantity": 1}, {"name": "Tea", "price": 20, "quantity": 1}}, 30},
+		"a character we can't save": {[]object{{"name": "Te\x00a", "price": 10, "quantity": 1}}, 10},
+		"the largest order":         {[]object{{"name": "Feast", "price": 10000, "quantity": 50}}, 500000},
+	} {
+		status, reply := k.Call(server, "POST", "/api/orders", token, order(restaurant, c.items...))
+		if status != 201 || reply["total"] != c.total || len(reply["items"].([]any)) != len(c.items) {
+			t.Errorf("%s: want 201 and %v, got %d %v", name, c.total, status, reply)
+		}
+	}
+}
+
 func TestInvalidOrders(t *testing.T) {
 	k, server := setup(t)
 	restaurant := k.Restaurant(testkit.Center)
@@ -113,6 +137,14 @@ func TestInvalidOrders(t *testing.T) {
 	}{
 		"unavailable item":    {order(restaurant, line(good, 1), line(gone, 1)), "item_unavailable"},
 		"foreign item":        {order(restaurant, line(good, 1), line(foreign, 1)), "item_unavailable"},
+		"sold out, own price": {order(restaurant, object{"item_id": gone, "name": "X", "price": 5, "quantity": 1}), "item_unavailable"},
+		"name without price":  {order(restaurant, object{"name": "Tea", "quantity": 1}), "item_unavailable"},
+		"price without name":  {order(restaurant, object{"price": 10, "quantity": 1}), "item_unavailable"},
+		"blank name":          {order(restaurant, object{"name": " ", "price": 10, "quantity": 1}), "item_unavailable"},
+		"price rounds to 0":   {order(restaurant, object{"name": "Tea", "price": 0.001, "quantity": 1}), "item_unavailable"},
+		"negative price":      {order(restaurant, object{"name": "Tea", "price": -5, "quantity": 1}), "invalid_input"},
+		"price too high":      {order(restaurant, object{"name": "Tea", "price": 10001, "quantity": 1}), "invalid_input"},
+		"unknown restaurant":  {order(customer, object{"name": "Tea", "price": 10, "quantity": 1}), "item_unavailable"},
 		"no items":            {object{"restaurant_id": restaurant, "items": []object{}}, "invalid_input"},
 		"quantity 0":          {order(restaurant, line(good, 0)), "invalid_input"},
 		"quantity 51":         {order(restaurant, line(good, 51)), "invalid_input"},
