@@ -1,0 +1,70 @@
+# The front door: the only part of the system that people reach directly.
+{
+	admin off
+	grace_period 5s # when stopping, do not wait for live tracking streams to end
+	servers {
+		protocols h1 h2 # not HTTP/3, which needs a UDP port we keep closed
+		timeouts {
+			read_header 10s # drop clients that connect and then send nothing
+			idle 2m
+		}
+	}
+}
+
+# ":80" is plain HTTP, for a laptop. On the server, set SITE_ADDRESS to the
+# public name and Caddy gets an HTTPS certificate by itself.
+{$SITE_ADDRESS::80} {
+	header {
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy no-referrer
+		-Server
+	}
+	@https protocol https
+	header @https Strict-Transport-Security "max-age=31536000"
+
+	request_body {
+		max_size 1MB
+	}
+
+	reverse_proxy api-1:8000 api-2:8000 {
+		lb_policy least_conn
+
+		# Ask each copy every second whether it is well; two failures take it out.
+		health_uri /health
+		health_interval 1s
+		health_timeout 3s
+		health_fails 2
+
+		# No fail_duration (judging a copy by failed requests): Caddy also counts
+		# uploads over the size limit as the copy's fault, so anyone could switch
+		# off both copies with a few big requests. We tested it.
+
+		# Try the other copy for up to 5 seconds. Caddy repeats a request only if
+		# it never reached a copy, or if it is a GET. A POST that may have been
+		# processed gets an error instead, and the client decides.
+		lb_try_duration 5s
+		lb_try_interval 100ms
+
+		flush_interval -1 # send live tracking events on at once
+
+		transport http {
+			dial_timeout 500ms
+			keepalive 90s # shorter than the 2 minutes of the API, so we never reuse a connection it is closing
+			keepalive_idle_conns_per_host 256
+		}
+	}
+
+	# Errors made here look the same as the API's own.
+	handle_errors {
+		@too_big expression {err.status_code} == 413
+		handle @too_big {
+			header Content-Type application/json
+			respond `{"error":{"code":"body_too_large","message":"The request body must be under 1 MB.","details":[],"retryable":false}}`
+		}
+		handle {
+			header Content-Type application/json
+			respond `{"error":{"code":"unavailable","message":"The service is not reachable right now. Please try again.","details":[],"retryable":true}}`
+		}
+	}
+}

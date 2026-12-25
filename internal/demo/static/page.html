@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="description" content="Place a test order and follow it live, from the kitchen to the door.">
+  <title>Tomato Live</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/vendor/leaflet.css">
+  <link rel="stylesheet" href="/static/page.css">
+  <script src="/static/vendor/leaflet.js" defer></script>
+  <script src="/static/page.js" defer></script>
+</head>
+<body>
+  <main>
+    <div id="map" role="region" aria-label="Map of the restaurant, the riders and the customer's home"></div>
+
+    <div class="side">
+      <header>
+        <strong>Tomato Live</strong>
+        <a href="/docs">API docs</a>
+      </header>
+
+      <section id="customer" aria-live="polite">
+        <h1 id="headline">Follow one order from the kitchen to the door</h1>
+        <p id="detail">You play everyone: the customer, the restaurant and the riders.</p>
+        <ol id="steps" hidden></ol>
+      </section>
+
+      <section id="action"></section>
+
+      <section id="support" hidden>
+        <h2>Ask about this order</h2>
+        <form id="ask">
+          <label for="question">Your question</label>
+          <div class="row">
+            <input id="question" maxlength="500" required autocomplete="off" value="Where is my order?">
+            <button class="quiet">Ask</button>
+          </div>
+        </form>
+        <p id="answer" aria-live="polite"></p>
+      </section>
+
+      <details id="history" hidden>
+        <summary>What the backend did</summary>
+        <ol id="log"></ol>
+      </details>
+    </div>
+  </main>
+  <noscript>This page needs JavaScript. The API docs are at /docs.</noscript>
+</body>
+</html>

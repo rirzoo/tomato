@@ -1,0 +1,16 @@
+# What changes on the Google Cloud server. Used together with compose.yaml.
+services:
+  caddy:
+    ports: !override ["80:80", "443:443"]
+    environment: { SITE_ADDRESS: "${SITE_ADDRESS:?set it in .env.cloud}" }
+    # Keeps the HTTPS certificate. Without this, every update would ask for a
+    # new one, and the issuer allows only a few per week.
+    volumes: ["caddy:/data"]
+
+  # Cloud SQL replaces this container.
+  postgres:
+    profiles: [laptop]
+  migrate:
+    depends_on: !reset null
+
+volumes: { caddy: {} }

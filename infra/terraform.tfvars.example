@@ -1,0 +1,7 @@
+# Copy to terraform.tfvars and fill in. Never commit the copy.
+project         = "my-project-id"
+billing_account = "000000-000000-000000"
+alert_email     = "me@example.com"
+
+# The database password is not set here. Before running Terraform, use:
+#   read -rs TF_VAR_db_password && export TF_VAR_db_password
