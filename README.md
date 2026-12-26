@@ -121,7 +121,7 @@ Measured on 24 Dec 2026 against the live server, which has 2 CPUs. In the second
 
 | Question | Our answer |
 |---|---|
-| What does an order look like? | `{"restaurant_id": "…", "items": [{"item_id": "…", "quantity": 2}], "dropoff": {"lat": 12.98, "lng": 77.6}}`. Item IDs come from the restaurant's menu, and the server sets their prices. A dish that isn't on the menu can be sent instead as `{"name": "…", "price": 45, "quantity": 1}`. `dropoff` is optional if the customer has a home address |
+| What does an order look like? | `{"restaurant_id": "…", "items": [{"item_id": "…", "quantity": 2}], "dropoff": {"lat": 12.98, "lng": 77.6}}`. Item IDs come from the restaurant's menu, and the server sets their prices. A dish that isn't on the menu can instead be sent as `{"name": "…", "price": 45, "quantity": 1}`. `dropoff` is optional if the customer has a home address |
 | When does an order count? | It is saved at once, but the restaurant can't see or accept it until the payment arrives. Unpaid orders are cancelled after 15 minutes |
 | Who can cancel? | The customer until the restaurant accepts, the restaurant until the food is ready, and an admin until the rider picks it up |
 | How far do we look for a rider? | 3 km at first, then 1 km more for every 15 seconds of waiting, up to 10 km |
@@ -218,7 +218,7 @@ I built this with Claude Code, Anthropic's coding assistant. It wrote nearly all
 
 **How the AI's work was checked**
 
-- The Go tests, 89 by now, ran with the race detector before each push. Those for dispatch let many workers compete for few riders, and kill or freeze workers halfway.
+- The Go tests, 89 by now, ran with the race detector before each push. The dispatch tests let many workers compete for few riders, and kill or freeze workers halfway.
 - The simulator checks the rules twice: in the replies the riders got, and in the database.
 - Load tests ran against the live server while parts of it were being killed.
 

@@ -266,7 +266,7 @@ Database rule: an order can have only one offer that is `PENDING` or `ACCEPTED`.
 
 Database rule: `price` is above 0.
 
-Clients read item IDs from `GET /api/restaurants/:id/menu`. The server always uses our price for those items, even if the request sends a different one. A dish without a menu ID needs a name and a price in the request. The server rejects an order if any item is sold out, or if an item has neither a known ID nor a name and price.
+Clients get item IDs from `GET /api/restaurants/:id/menu`. For those items the server uses our price, even if the request sends a different one. A dish without a menu ID needs a name and a price in the request. The server rejects the order if any item is sold out, or if an item has neither a known ID nor a name and price.
 
 ### `dispatch_jobs`
 
